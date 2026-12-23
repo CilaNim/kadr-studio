@@ -136,7 +136,7 @@ mod tests {
         let luts = color_list_builtin_luts(&handle);
         assert!(!luts.is_empty());
 
-        let src = vec![128u8, 128, 128, 255].repeat(4 * 4);
+        let src = [128u8, 128, 128, 255].repeat(4 * 4);
         let preview =
             preview_render_frame(&handle, c1, src, 4, 4, 4, 4, false, 0).expect("render frame");
         assert_eq!(preview.rgba8.len(), 4 * 4 * 4);
@@ -154,8 +154,8 @@ mod tests {
         assert_eq!(instantiated.main_clip_count, 2);
 
         // Blend & transition previews execute cleanly.
-        let a = vec![255u8, 0, 0, 255].repeat(4);
-        let b = vec![0u8, 0, 255, 255].repeat(4);
+        let a = [255u8, 0, 0, 255].repeat(4);
+        let b = [0u8, 0, 255, 255].repeat(4);
         let blended =
             preview_composite_blend(&handle, a.clone(), b.clone(), 2, 2, BlendMode::Screen, 0.5)
                 .unwrap();

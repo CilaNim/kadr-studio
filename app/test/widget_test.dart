@@ -146,13 +146,13 @@ void main() {
       expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
 
       // Text
-      await bridge.addClip(trackKind: TrackKind.text, kind: ClipKind.text, label: 'Title');
-      await tester.pumpAndSettle();
+      bridge.addClip(trackKind: TrackKind.text, kind: ClipKind.text, label: 'Title');
+      await tester.pump();
       expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
 
       // Sticker
-      await bridge.addClip(trackKind: TrackKind.overlay, kind: ClipKind.sticker, label: 'Star');
-      await tester.pumpAndSettle();
+      bridge.addClip(trackKind: TrackKind.overlay, kind: ClipKind.sticker, label: 'Star');
+      await tester.pump();
       expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
     });
 
