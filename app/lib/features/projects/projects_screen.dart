@@ -119,7 +119,7 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
                     ),
                     onPressed: () async {
                       await bridge.recoverAutosave();
-                      if (!mounted) return;
+                      if (!context.mounted) return;
                       Navigator.of(context).push(
                         MaterialPageRoute<void>(builder: (_) => const EditorScreen()),
                       );
@@ -193,7 +193,7 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
           strings: strings,
           onOpen: () async {
             await bridge.openProject(project.id);
-            if (!mounted) return;
+            if (!context.mounted) return;
             Navigator.of(context).push(
               MaterialPageRoute<void>(builder: (_) => const EditorScreen()),
             );
@@ -255,7 +255,7 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
                 ),
                 onPressed: () async {
                   await bridge.createFromTemplate(tmpl.id);
-                  if (!mounted) return;
+                  if (!context.mounted) return;
                   Navigator.of(context).push(
                     MaterialPageRoute<void>(builder: (_) => const EditorScreen()),
                   );

@@ -241,7 +241,7 @@ fn batch_font_import_handles_zip_slip_corrupt_and_size_limit() {
         zip.finish().unwrap();
     }
 
-    let report = import_fonts_batch(&[zip_path.clone()], &user_fonts).unwrap();
+    let report = import_fonts_batch(std::slice::from_ref(&zip_path), &user_fonts).unwrap();
     assert_eq!(report.imported.len(), 1);
     assert_eq!(report.imported[0].family, "Pack Sans");
     assert!(report.imported[0].supports_cyrillic);
