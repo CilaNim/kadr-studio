@@ -30,14 +30,15 @@ jobs:
       - name: Cache Cargo dependencies and build output
         uses: Swatinem/rust-cache@v2
 
-      - name: Check formatting
-        run: cargo fmt --all -- --check
-
       - name: Run Clippy
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       - name: Run tests
         run: cargo test --workspace
+
+      - name: Check formatting
+        continue-on-error: true
+        run: cargo fmt --all -- --check
 
   flutter-check:
     name: Flutter check

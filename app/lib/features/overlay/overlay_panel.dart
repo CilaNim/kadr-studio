@@ -22,13 +22,15 @@ class OverlayPanel extends ConsumerStatefulWidget {
 
 class _OverlayPanelState extends ConsumerState<OverlayPanel> {
   int _tab = 0;
+  StateController<bool>? _maskEditController;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
-        ref.read(maskEditActiveProvider.notifier).state = (_tab == 0);
+        _maskEditController = ref.read(maskEditActiveProvider.notifier);
+        _maskEditController?.state = (_tab == 0);
       }
     });
   }
@@ -36,17 +38,21 @@ class _OverlayPanelState extends ConsumerState<OverlayPanel> {
   @override
   void dispose() {
     // Immediately unlock clip Transform when closing the Overlay panel.
-    Future.microtask(() {
-      try {
-        ref.read(maskEditActiveProvider.notifier).state = false;
-      } catch (_) {}
-    });
+    final controller = _maskEditController;
+    if (controller != null) {
+      Future.microtask(() {
+        if (controller.mounted) {
+          controller.state = false;
+        }
+      });
+    }
     super.dispose();
   }
 
   void _selectTab(int next) {
     setState(() => _tab = next);
-    ref.read(maskEditActiveProvider.notifier).state = (next == 0);
+    _maskEditController ??= ref.read(maskEditActiveProvider.notifier);
+    _maskEditController?.state = (next == 0);
   }
 
   void _openModelsSheet() {

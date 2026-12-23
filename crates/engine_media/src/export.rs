@@ -96,14 +96,14 @@ impl VideoCodec {
 
     /// Suggested default video bitrate in Mbps for the given resolution and frame rate.
     pub fn recommended_bitrate_mbps(self, resolution: ExportResolution, fps: ExportFps) -> f64 {
-        let base_h264 = match resolution {
+        let base_h264: f64 = match resolution {
             ExportResolution::P720 => 8.0,
             ExportResolution::P1080 => 16.0,
             ExportResolution::K2 => 28.0,
             ExportResolution::K4 => 50.0,
         };
-        let fps_factor = if fps.as_f64() >= 50.0 { 1.4 } else { 1.0 };
-        let codec_factor = match self {
+        let fps_factor: f64 = if fps.as_f64() >= 50.0 { 1.4 } else { 1.0 };
+        let codec_factor: f64 = match self {
             Self::H264 => 1.0,
             Self::H265 => 0.72,
         };

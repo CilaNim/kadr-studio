@@ -229,8 +229,6 @@ class _TimelineWidgetState extends ConsumerState<TimelineWidget>
                                 snapshot: snap,
                                 pxPerSec: pxPerSec,
                                 centerX: centerX,
-                                thumbCache: _thumbCache,
-                                nowMs: DateTime.now().millisecondsSinceEpoch,
                               ),
                             ),
                           ),
@@ -594,15 +592,11 @@ class _TimelinePainter extends CustomPainter {
     required this.snapshot,
     required this.pxPerSec,
     required this.centerX,
-    required this.thumbCache,
-    required this.nowMs,
   });
 
   final EngineSnapshot snapshot;
   final double pxPerSec;
   final double centerX;
-  final ThumbnailTileCache thumbCache;
-  final int nowMs;
 
   @override
   void paint(Canvas canvas, Size size) {
