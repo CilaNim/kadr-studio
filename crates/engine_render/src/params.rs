@@ -144,12 +144,30 @@ impl RgbaImageF32 {
     }
 }
 
+mod serde_u32_256 {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(arr: &[u32; 256], s: S) -> Result<S::Ok, S::Error> {
+        arr.as_slice().serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u32; 256], D::Error> {
+        let vec = Vec::<u32>::deserialize(d)?;
+        vec.try_into()
+            .map_err(|_| serde::de::Error::custom("expected array of length 256"))
+    }
+}
+
 /// 256-bin RGB and Rec.709 luminance histogram.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Histogram256 {
+    #[serde(with = "serde_u32_256")]
     pub r: [u32; 256],
+    #[serde(with = "serde_u32_256")]
     pub g: [u32; 256],
+    #[serde(with = "serde_u32_256")]
     pub b: [u32; 256],
+    #[serde(with = "serde_u32_256")]
     pub luma: [u32; 256],
 }
 

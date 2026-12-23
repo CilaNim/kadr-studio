@@ -53,8 +53,8 @@ impl MonotoneSpline {
         sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
 
         // Deduplicate near-identical x values (keep the latest value on collision).
-        let mut xs = Vec::with_capacity(sorted.len());
-        let mut ys = Vec::with_capacity(sorted.len());
+        let mut xs: Vec<f32> = Vec::with_capacity(sorted.len());
+        let mut ys: Vec<f32> = Vec::with_capacity(sorted.len());
         for p in sorted {
             if let Some(&last_x) = xs.last() {
                 if (p.x - last_x).abs() < 1e-5 {

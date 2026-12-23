@@ -717,14 +717,24 @@ mod tests {
         let total = WHISPER_SAMPLE_RATE_HZ * 3; // 3 seconds
         let mut pcm = vec![0.0f32; total];
         // Speech-like tone burst 1: 0.3s..1.0s (440 Hz + harmonic -> realistic ZCR ~0.055)
-        for i in (WHISPER_SAMPLE_RATE_HZ * 3 / 10)..WHISPER_SAMPLE_RATE_HZ {
+        for (i, sample) in pcm
+            .iter_mut()
+            .enumerate()
+            .take(WHISPER_SAMPLE_RATE_HZ)
+            .skip(WHISPER_SAMPLE_RATE_HZ * 3 / 10)
+        {
             let t = i as f32 / WHISPER_SAMPLE_RATE_HZ as f32;
-            pcm[i] = 0.25 * (2.0 * PI * 440.0 * t).sin() + 0.1 * (2.0 * PI * 880.0 * t).sin();
+            *sample = 0.25 * (2.0 * PI * 440.0 * t).sin() + 0.1 * (2.0 * PI * 880.0 * t).sin();
         }
         // Burst 2: 1.8s..2.6s
-        for i in (WHISPER_SAMPLE_RATE_HZ * 18 / 10)..(WHISPER_SAMPLE_RATE_HZ * 26 / 10) {
+        for (i, sample) in pcm
+            .iter_mut()
+            .enumerate()
+            .take(WHISPER_SAMPLE_RATE_HZ * 26 / 10)
+            .skip(WHISPER_SAMPLE_RATE_HZ * 18 / 10)
+        {
             let t = i as f32 / WHISPER_SAMPLE_RATE_HZ as f32;
-            pcm[i] = 0.25 * (2.0 * PI * 330.0 * t).sin() + 0.08 * (2.0 * PI * 660.0 * t).sin();
+            *sample = 0.25 * (2.0 * PI * 330.0 * t).sin() + 0.08 * (2.0 * PI * 660.0 * t).sin();
         }
         pcm
     }
