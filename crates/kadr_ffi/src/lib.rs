@@ -311,8 +311,14 @@ mod tests {
         name.extend_from_slice(&fam_u16);
         name.extend_from_slice(&sty_u16);
 
+        let mut hhea = vec![0u8; 36];
+        hhea[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes());
+        hhea[4..6].copy_from_slice(&800i16.to_be_bytes());
+        hhea[6..8].copy_from_slice(&(-200i16).to_be_bytes());
+        hhea[34..36].copy_from_slice(&1u16.to_be_bytes());
+
         let mut tables: Vec<(&[u8; 4], Vec<u8>)> =
-            vec![(b"head", head), (b"maxp", maxp), (b"name", name)];
+            vec![(b"head", head), (b"hhea", hhea), (b"maxp", maxp), (b"name", name)];
         tables.sort_by_key(|(tag, _)| **tag);
 
         let num_tables = tables.len() as u16;

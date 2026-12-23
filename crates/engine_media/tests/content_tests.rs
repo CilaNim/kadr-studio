@@ -27,6 +27,7 @@ fn unique_temp_dir(prefix: &str) -> PathBuf {
 /// with UTF-16BE `name` records and a format-4 `cmap` covering optional Latin & Cyrillic ranges.
 fn build_minimal_ttf(family: &str, style: &str, include_latin: bool, include_cyrillic: bool) -> Vec<u8> {
     let head = build_head_table();
+    let hhea = build_hhea_table();
     let maxp = build_maxp_table(128);
     let name = build_name_table(family, style);
     let cmap = build_cmap_format4(include_latin, include_cyrillic);
@@ -34,6 +35,7 @@ fn build_minimal_ttf(family: &str, style: &str, include_latin: bool, include_cyr
     let mut tables: Vec<(&[u8; 4], Vec<u8>)> = vec![
         (b"cmap", cmap),
         (b"head", head),
+        (b"hhea", hhea),
         (b"maxp", maxp),
         (b"name", name),
     ];
@@ -80,6 +82,15 @@ fn build_head_table() -> Vec<u8> {
     t[40..42].copy_from_slice(&1000i16.to_be_bytes()); // xMax
     t[42..44].copy_from_slice(&1000i16.to_be_bytes()); // yMax
     t[50..52].copy_from_slice(&0i16.to_be_bytes()); // indexToLocFormat (short)
+    t
+}
+
+fn build_hhea_table() -> Vec<u8> {
+    let mut t = vec![0u8; 36];
+    t[0..4].copy_from_slice(&0x0001_0000u32.to_be_bytes()); // major/minor version 1.0
+    t[4..6].copy_from_slice(&800i16.to_be_bytes()); // ascender
+    t[6..8].copy_from_slice(&(-200i16).to_be_bytes()); // descender
+    t[34..36].copy_from_slice(&1u16.to_be_bytes()); // numberOfHMetrics
     t
 }
 
