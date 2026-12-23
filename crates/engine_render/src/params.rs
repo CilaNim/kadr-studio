@@ -78,7 +78,7 @@ impl RgbaImageF32 {
             return None;
         }
         let mut pixels = Vec::with_capacity((width as usize) * (height as usize));
-        for chunk in data.chunks_exact(4) {
+        for chunk in data.as_chunks::<4>().0.iter() {
             let r = crate::hsl::srgb_to_linear(chunk[0] as f32 / 255.0);
             let g = crate::hsl::srgb_to_linear(chunk[1] as f32 / 255.0);
             let b = crate::hsl::srgb_to_linear(chunk[2] as f32 / 255.0);

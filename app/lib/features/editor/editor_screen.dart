@@ -171,8 +171,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> {
       final h = int.tryParse(hCtrl.text) ?? snap.customHeight;
       await ref.read(engineBridgeProvider).setAspectRatio(
             KadrAspectRatio.custom,
-            customWidth: w.clamp(120, 7680),
-            customHeight: h.clamp(120, 7680),
+            customWidth: w.clamp(120, 7680).toInt(),
+            customHeight: h.clamp(120, 7680).toInt(),
           );
     }
   }

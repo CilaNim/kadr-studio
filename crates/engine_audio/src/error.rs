@@ -66,7 +66,7 @@ pub(crate) fn validate_pcm(
     if sample_rate == 0 {
         return Err(AudioError::invalid("sample_rate", "must be greater than 0"));
     }
-    if samples.len() % channels != 0 {
+    if !samples.len().is_multiple_of(channels) {
         return Err(AudioError::UnalignedBuffer {
             len: samples.len(),
             channels,

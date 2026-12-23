@@ -546,7 +546,7 @@ class _PreviewPlaceholder extends StatelessWidget {
                         textAlign: TextAlign.center,
                         style: TextStyle(
                           color: Color(clip!.textStyle.color),
-                          fontSize: (clip!.textStyle.fontSize * 0.55).clamp(14, 48),
+                          fontSize: (clip!.textStyle.fontSize * 0.55).clamp(14.0, 48.0).toDouble(),
                           letterSpacing: clip!.textStyle.letterSpacing,
                           height: clip!.textStyle.lineHeight,
                           fontWeight: FontWeight.w700,

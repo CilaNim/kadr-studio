@@ -307,7 +307,7 @@ class KadrEngineBridge {
 
   void seekTo(int timeUs) {
     final maxDur = math.max(0, _snapshot.totalDurationUs);
-    final clamped = timeUs.clamp(0, maxDur);
+    final clamped = timeUs.clamp(0, maxDur).toInt();
     _emit(_snapshot.copyWith(playheadUs: clamped));
     _dispatchNative('timeline_seek', {'time_us': clamped});
   }
@@ -590,7 +590,8 @@ class KadrEngineBridge {
     final clip = _snapshot.selectedClip;
     if (clip == null) return;
     final localUs = (_snapshot.playheadUs - clip.timelineStartUs)
-        .clamp(0, clip.outputDurationUs);
+        .clamp(0, clip.outputDurationUs)
+        .toInt();
     final list = List<int>.from(audio ? clip.audioKeyframesUs : clip.keyframesUs);
     final existingIdx = list.indexWhere((k) => (k - localUs).abs() < 40000);
     if (existingIdx >= 0) {
@@ -675,7 +676,8 @@ class KadrEngineBridge {
   Future<void> addManualBeat(String clipId) async {
     final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
     final localUs = (_snapshot.playheadUs - clip.timelineStartUs)
-        .clamp(0, clip.outputDurationUs);
+        .clamp(0, clip.outputDurationUs)
+        .toInt();
     final beats = List<int>.from(clip.audio.beatMarkersUs);
     if (!beats.any((b) => (b - localUs).abs() < 35000)) {
       beats

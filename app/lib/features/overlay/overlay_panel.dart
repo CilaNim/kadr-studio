@@ -288,7 +288,7 @@ class _OverlayPanelState extends ConsumerState<OverlayPanel> {
               child: Slider(
                 min: 150000,
                 max: 1500000,
-                value: clip.transitionDurationUs.toDouble().clamp(150000, 1500000),
+                value: clip.transitionDurationUs.toDouble().clamp(150000.0, 1500000.0).toDouble(),
                 onChanged: (v) => bridge.setTransition(clip.id, clip.transitionIn, durationUs: v.round()),
               ),
             ),

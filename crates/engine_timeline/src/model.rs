@@ -949,19 +949,10 @@ impl Clip {
 }
 
 /// Primary magnetic ripple track: clips are strictly contiguous starting at `0`.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Default, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MainTrack {
     pub id: TrackId,
     pub clips: Vec<Clip>,
-}
-
-impl Default for MainTrack {
-    fn default() -> Self {
-        Self {
-            id: TrackId::new(),
-            clips: Vec::new(),
-        }
-    }
 }
 
 impl MainTrack {

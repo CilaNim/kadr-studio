@@ -64,7 +64,7 @@ fn build_minimal_ttf(family: &str, style: &str, include_latin: bool, include_cyr
 
     for (_, data) in &tables {
         out.extend_from_slice(data);
-        while out.len() % 4 != 0 {
+        while !out.len().is_multiple_of(4) {
             out.push(0);
         }
     }

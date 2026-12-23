@@ -513,7 +513,7 @@ impl SegmentationBackend for EdgeAwareFallbackSegmenter {
         let bg_luma = 0.2126 * bg[0] + 0.7152 * bg[1] + 0.0722 * bg[2];
 
         let mut luma = vec![0.0f32; w * h];
-        for (px, dst) in rgba.data.chunks_exact(4).zip(luma.iter_mut()) {
+        for (px, dst) in rgba.data.as_chunks::<4>().0.iter().zip(luma.iter_mut()) {
             let r = px[0] as f32 / 255.0;
             let g = px[1] as f32 / 255.0;
             let b = px[2] as f32 / 255.0;

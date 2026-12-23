@@ -415,7 +415,7 @@ fn synth_glitch_zap(len: usize, sr: f64) -> Vec<f64> {
     for i in 0..len {
         let t = i as f64 / sr;
         let u = i as f64 / len as f64;
-        if i % hold_samples == 0 {
+        if i.is_multiple_of(hold_samples) {
             let sweep = 260.0 + 2200.0 * (1.0 - u).powf(2.0);
             let fm = (TAU * 95.0 * t).sin() * 640.0;
             phase += TAU * (sweep + fm).max(60.0) * hold_samples as f64 / sr;

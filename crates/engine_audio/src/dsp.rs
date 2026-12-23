@@ -71,7 +71,7 @@ pub fn denoise_with_config(
             format!("must be finite and in 0.0..=1.0, got {}", config.intensity),
         ));
     }
-    if config.fft_size < 32 || config.fft_size % 2 != 0 {
+    if config.fft_size < 32 || !config.fft_size.is_multiple_of(2) {
         return Err(AudioError::invalid(
             "fft_size",
             "must be an even integer >= 32",

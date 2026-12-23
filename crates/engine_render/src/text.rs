@@ -537,7 +537,7 @@ impl TrueTypeData {
                     }
                 }
                 xs.sort_by(|a, b| a.total_cmp(b));
-                for pair in xs.chunks_exact(2) {
+                for pair in xs.as_chunks::<2>().0.iter() {
                     let start = (pair[0] - x0 as f32).max(0.0);
                     let end = (pair[1] - x0 as f32).min(width as f32);
                     if end <= start {
@@ -830,8 +830,10 @@ fn parse_font_family_name(name_table: &[u8]) -> Option<String> {
         let slice = &name_table[str_off + off..str_off + off + len];
         if platform == 3 || platform == 0 {
             let units: Vec<u16> = slice
-                .chunks_exact(2)
-                .map(|c| u16::from_be_bytes([c[0], c[1]]))
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|c| u16::from_be_bytes(*c))
                 .collect();
             if let Ok(s) = String::from_utf16(&units) {
                 return Some(s);

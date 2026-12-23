@@ -77,9 +77,9 @@ class ThumbnailTileCache {
     final shade = 0.22 + 0.14 * math.sin(phase).abs();
     final color = Color.fromARGB(
       255,
-      (shade * 165).round().clamp(36, 96),
-      (shade * 205).round().clamp(44, 118),
-      (shade * 245).round().clamp(54, 138),
+      (shade * 165).round().clamp(36, 96).toInt(),
+      (shade * 205).round().clamp(44, 118).toInt(),
+      (shade * 245).round().clamp(54, 138).toInt(),
     );
     put(CachedThumbnailTile(
       clipId: clipId,

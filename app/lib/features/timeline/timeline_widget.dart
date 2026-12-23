@@ -60,7 +60,7 @@ class _TimelineWidgetState extends ConsumerState<TimelineWidget>
     final pxPerSec = ref.read(timelinePxPerSecProvider);
     final bridge = ref.read(engineBridgeProvider);
     final maxDur = math.max(0, snap.totalDurationUs);
-    final nextUs = TimelineMath.pxToUs(_flingController.value, pxPerSec).clamp(0, maxDur);
+    final nextUs = TimelineMath.pxToUs(_flingController.value, pxPerSec).clamp(0, maxDur).toInt();
     if (nextUs == _lastPlayheadUs) return;
 
     _triggerHapticOnCrossings(_lastPlayheadUs, nextUs, snap);
@@ -99,7 +99,7 @@ class _TimelineWidgetState extends ConsumerState<TimelineWidget>
 
     final pxPerSec = ref.read(timelinePxPerSecProvider);
     final deltaUs = TimelineMath.pxToUs(-details.focalPointDelta.dx, pxPerSec);
-    final raw = (_playheadAtScaleStart + deltaUs).clamp(0, math.max(0, snap.totalDurationUs));
+    final raw = (_playheadAtScaleStart + deltaUs).clamp(0, math.max(0, snap.totalDurationUs)).toInt();
     _playheadAtScaleStart = raw;
 
     final snapped = TimelineMath.snapTime(

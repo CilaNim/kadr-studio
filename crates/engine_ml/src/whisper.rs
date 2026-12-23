@@ -468,14 +468,14 @@ where
     let mut zcrs = Vec::with_capacity(num_frames);
 
     for (frame_idx, chunk) in pcm.chunks(VAD_FRAME_SAMPLES).enumerate() {
-        if frame_idx % 8 == 0 && cancel.load(Ordering::Acquire) {
+        if frame_idx.is_multiple_of(8) && cancel.load(Ordering::Acquire) {
             return Err(MlError::Cancelled);
         }
         let (rms, zcr) = frame_rms_and_zcr(chunk);
         energies.push(rms);
         zcrs.push(zcr);
 
-        if frame_idx % 16 == 0 || frame_idx + 1 == num_frames {
+        if frame_idx.is_multiple_of(16) || frame_idx + 1 == num_frames {
             let processed_ms = ((frame_idx + 1) as u64 * VAD_FRAME_MS).min(total_ms);
             let fraction = ((frame_idx + 1) as f32 / num_frames.max(1) as f32) * 0.8;
             on_progress(TranscribeProgress {

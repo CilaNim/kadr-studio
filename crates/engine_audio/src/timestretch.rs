@@ -127,7 +127,7 @@ pub fn wsola_stretch(
         None => default_win,
     };
     // Ensure even window size for exact 50% Hann overlap-add (COLAs to 1.0).
-    if win_len % 2 != 0 {
+    if !win_len.is_multiple_of(2) {
         win_len += 1;
     }
 

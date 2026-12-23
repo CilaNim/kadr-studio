@@ -158,7 +158,7 @@ class AudioPanel extends ConsumerWidget {
                             Slider(
                               min: 0,
                               max: 3000000,
-                              value: clip.audio.fadeInUs.toDouble().clamp(0, 3000000),
+                              value: clip.audio.fadeInUs.toDouble().clamp(0.0, 3000000.0).toDouble(),
                               onChanged: (v) => bridge.setAudioConfig(
                                 clip.id,
                                 clip.audio.copyWith(fadeInUs: v.round()),
@@ -179,7 +179,7 @@ class AudioPanel extends ConsumerWidget {
                             Slider(
                               min: 0,
                               max: 3000000,
-                              value: clip.audio.fadeOutUs.toDouble().clamp(0, 3000000),
+                              value: clip.audio.fadeOutUs.toDouble().clamp(0.0, 3000000.0).toDouble(),
                               onChanged: (v) => bridge.setAudioConfig(
                                 clip.id,
                                 clip.audio.copyWith(fadeOutUs: v.round()),

@@ -445,9 +445,9 @@ mod tests {
             if pos + 200 >= total {
                 break;
             }
-            let amp = if step % 4 == 0 {
+            let amp = if step.is_multiple_of(4) {
                 1.0
-            } else if step % 2 == 0 {
+            } else if step.is_multiple_of(2) {
                 0.55
             } else {
                 0.22

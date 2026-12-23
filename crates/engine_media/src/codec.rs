@@ -38,7 +38,7 @@ impl PixelFormat {
                 .checked_mul(4)
                 .ok_or_else(|| MediaError::InvalidFrame("RGBA8 byte size overflow".into())),
             Self::Nv12 => {
-                if width % 2 != 0 || height % 2 != 0 {
+                if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
                     return Err(MediaError::InvalidFrame(
                         "NV12 requires even width and height".into(),
                     ));

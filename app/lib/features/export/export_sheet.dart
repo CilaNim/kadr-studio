@@ -150,7 +150,7 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
               min: 4,
               max: 100,
               divisions: 96,
-              value: _settings.videoBitrateMbps.clamp(4, 100),
+              value: _settings.videoBitrateMbps.clamp(4.0, 100.0).toDouble(),
               onChanged: progress.running
                   ? null
                   : (v) => setState(() => _settings = _settings.copyWith(videoBitrateMbps: v)),
