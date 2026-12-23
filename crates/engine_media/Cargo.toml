@@ -1,0 +1,23 @@
+[package]
+name = "engine_media"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ffmpeg-fallback = []
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+rayon.workspace = true
+tokio.workspace = true
+lru.workspace = true
+parking_lot.workspace = true
+sha2.workspace = true
+hex.workspace = true
+symphonia.workspace = true
+zip.workspace = true
+ttf-parser.workspace = true

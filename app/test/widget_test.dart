@@ -1,0 +1,234 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:kadr_studio/core/bridge.dart';
+import 'package:kadr_studio/core/models.dart';
+import 'package:kadr_studio/core/theme.dart';
+import 'package:kadr_studio/features/color/color_panel.dart';
+import 'package:kadr_studio/features/editor/context_toolbar.dart';
+import 'package:kadr_studio/features/export/export_sheet.dart';
+import 'package:kadr_studio/features/ml/ml_models_sheet.dart';
+import 'package:kadr_studio/features/speed/speed_panel.dart';
+import 'package:kadr_studio/features/timeline/thumbnail_cache.dart';
+import 'package:kadr_studio/features/timeline/timeline_math.dart';
+import 'package:kadr_studio/main.dart';
+
+void main() {
+  group('Theme tokens', () {
+    test('uses VN-style dark pure canvas and high-contrast accents', () {
+      final theme = buildKadrDarkTheme();
+      expect(theme.brightness, Brightness.dark);
+      expect(theme.scaffoldBackgroundColor, const Color(0xFF0D0D0E));
+      expect(theme.colorScheme.surface, const Color(0xFF1A1A1C));
+      expect(theme.colorScheme.primary, const Color(0xFFF5C518));
+      expect(theme.colorScheme.secondary, const Color(0xFF00D1FF));
+    });
+  });
+
+  group('TimelineMath', () {
+    test('formats exact MM:SS.ff timecodes', () {
+      expect(TimelineMath.formatTimecode(0, 30), '00:00.00');
+      expect(TimelineMath.formatTimecode(400000, 30), '00:00.12');
+      expect(TimelineMath.formatTimecode(65500000, 30), '01:05.15');
+    });
+
+    test('zoom clamps and compact overview triggers at <= 10 px/s', () {
+      expect(TimelineMath.clampZoom(0.01), TimelineMath.minPxPerSec);
+      expect(TimelineMath.clampZoom(2000.0), TimelineMath.maxPxPerSec);
+      expect(TimelineMath.isCompactOverview(10.0), true);
+      expect(TimelineMath.isCompactOverview(5.0), true);
+      expect(TimelineMath.isCompactOverview(10.5), false);
+      expect(TimelineMath.selectMipLevel(10), MipLevel.overview16px);
+      expect(TimelineMath.selectMipLevel(64), MipLevel.medium4px);
+      expect(TimelineMath.selectMipLevel(200), MipLevel.detail1px);
+    });
+
+    test('magnetic beat snapping and cut-boundary crossing', () {
+      final snapped = TimelineMath.snapTime(
+        candidateUs: 1050000,
+        beatMarkersUs: const [1000000, 2000000],
+        beatSnapEnabled: true,
+        pxPerSec: 100,
+      );
+      expect(snapped.snapped, true);
+      expect(snapped.timeUs, 1000000);
+
+      expect(TimelineMath.crossedCutBoundary(3900000, 4300000, const [0, 4200000, 8000000]), true);
+      expect(TimelineMath.crossedCutBoundary(1000000, 2000000, const [0, 4200000, 8000000]), false);
+    });
+
+    test('90-degree rotation magnetic snap within +-3 deg', () {
+      expect(TimelineMath.snapRotation90(88.2).snapped, true);
+      expect(TimelineMath.snapRotation90(88.2).targetAngle, 90);
+      expect(TimelineMath.snapRotation90(181.5).targetAngle, 180);
+      expect(TimelineMath.snapRotation90(358.9).targetAngle, 0);
+      expect(TimelineMath.snapRotation90(45.0).snapped, false);
+    });
+  });
+
+  group('ThumbnailTileCache', () {
+    test('falls back to nearest cached neighbor without flicker', () {
+      final cache = ThumbnailTileCache(maxEntries: 8);
+      cache.ensureFilmstripTile('c1', 0, 100);
+      final hit = cache.getOrNearest('c1', 500000);
+      expect(hit.tile, isNotNull);
+      expect(hit.isFallback, true);
+      expect(hit.tile!.timeUs, 0);
+    });
+  });
+
+  group('Models & Content Counts', () {
+    test('exposes 13 active transitions, 12 active FX, 15 title templates, 12 stickers, 8 SFX', () {
+      expect(TransitionKind.values.length - 1, 13);
+      expect(FxKind.values.length - 1, 12);
+      expect(kStarterFonts.length, 7);
+      expect(kStarterTitleTemplates.length, 15);
+      expect(kStarterStickers.length, 12);
+      expect(kStarterSfx.length, 8);
+    });
+
+    test('export file size estimate scales linearly with duration and bitrate', () {
+      const settings = ExportSettings(videoBitrateMbps: 20, audioBitrateKbps: 192);
+      final size10s = settings.estimateSizeMb(10 * 1000000);
+      final size20s = settings.estimateSizeMb(20 * 1000000);
+      expect(size10s, greaterThan(20.0));
+      expect((size20s / size10s), closeTo(2.0, 0.02));
+    });
+
+    test('speed curve presets stay within valid bounds', () {
+      for (final preset in SpeedPreset.values) {
+        final pts = SpeedConfig.presetPoints(preset);
+        expect(pts.length, inInclusiveRange(2, 12));
+        expect(pts.first.x, 0.0);
+        expect(pts.last.x, 1.0);
+        for (final p in pts) {
+          expect(p.y, inInclusiveRange(0.1, 8.0));
+        }
+      }
+    });
+  });
+
+  group('Widgets & UX Guarantees', () {
+    testWidgets('maskEditActiveProvider isolates mask mode from default transform mode', (tester) async {
+      final container = ProviderContainer();
+      addTearDown(container.dispose);
+      expect(container.read(maskEditActiveProvider), false);
+      container.read(maskEditActiveProvider.notifier).state = true;
+      expect(container.read(maskEditActiveProvider), true);
+      container.read(maskEditActiveProvider.notifier).state = false;
+      expect(container.read(maskEditActiveProvider), false);
+    });
+
+    testWidgets('context toolbar keeps exact 64px height across all selection types', (tester) async {
+      final bridge = KadrEngineBridge();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: Align(alignment: Alignment.bottomCenter, child: ContextToolbar())),
+          ),
+        ),
+      );
+
+      // Selected Video
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
+
+      // None
+      bridge.selectClip(null);
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
+
+      // Audio
+      bridge.selectClip('audio_1');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
+
+      // Text
+      await bridge.addClip(trackKind: TrackKind.text, kind: ClipKind.text, label: 'Title');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
+
+      // Sticker
+      await bridge.addClip(trackKind: TrackKind.overlay, kind: ClipKind.sticker, label: 'Star');
+      await tester.pumpAndSettle();
+      expect(tester.getSize(find.byType(ContextToolbar)).height, 64.0);
+    });
+
+    testWidgets('renders projects screen with recovery banner', (tester) async {
+      await tester.pumpWidget(const ProviderScope(child: KadrApp()));
+      await tester.pumpAndSettle();
+      expect(find.text('Kadr'), findsOneWidget);
+      expect(find.text('Evening Reel'), findsOneWidget);
+    });
+
+    testWidgets('speed panel toggles curve mode cleanly', (tester) async {
+      final bridge = KadrEngineBridge();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: SpeedPanel()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('1.00x'), findsOneWidget);
+    });
+
+    testWidgets('color panel switches between tabs cleanly', (tester) async {
+      final bridge = KadrEngineBridge();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: ColorPanel()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('HSL'));
+      await tester.pumpAndSettle();
+      expect(find.text('Красн.'), findsOneWidget);
+    });
+
+    testWidgets('export sheet displays resolution, fps, bitrate and estimate', (tester) async {
+      final bridge = KadrEngineBridge();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: ExportSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('720p'), findsOneWidget);
+      expect(find.text('4K'), findsOneWidget);
+      expect(find.text('60'), findsOneWidget);
+      expect(find.textContaining('MB'), findsOneWidget);
+    });
+
+    testWidgets('ml models sheet lists all 5 on-demand models', (tester) async {
+      final bridge = KadrEngineBridge();
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: MlModelsSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Whisper Tiny'), findsOneWidget);
+      expect(find.text('Whisper Small'), findsOneWidget);
+      expect(find.text('RVM Auto Cutout'), findsOneWidget);
+      expect(find.text('Selfie Segmentation'), findsOneWidget);
+    });
+  });
+}

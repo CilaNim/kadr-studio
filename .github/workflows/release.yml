@@ -1,0 +1,493 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Optional release tag (e.g. v1.0.0). Defaults to Cargo.toml version.'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  prepare:
+    name: Resolve release tag
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      tag: ${{ steps.resolve.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Compute and validate tag
+        id: resolve
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "push" ]; then
+            TAG="$REF_NAME"
+          elif [ -n "$INPUT_VERSION" ]; then
+            case "$INPUT_VERSION" in
+              v*) TAG="$INPUT_VERSION" ;;
+              *) TAG="v$INPUT_VERSION" ;;
+            esac
+          else
+            PKG_VER="$(sed -n 's/^version = "\([^"]*\)"/\1/p' Cargo.toml | head -n 1)"
+            if [ -z "$PKG_VER" ]; then
+              echo "::error::Could not determine version from Cargo.toml"
+              exit 1
+            fi
+            TAG="v${PKG_VER}"
+          fi
+
+          if ! printf '%s' "$TAG" | grep -Eq '^[A-Za-z0-9._-]+$'; then
+            echo "::error::Invalid release tag format: $TAG"
+            exit 1
+          fi
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved release tag: $TAG"
+
+  build-android:
+    name: Build Android (APK & AAB)
+    needs: prepare
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    outputs:
+      signed: ${{ steps.signing.outputs.signed }}
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Java 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Install Rust toolchain for Android targets
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android, armv7-linux-androideabi
+
+      - name: Cache Cargo dependencies and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: android
+
+      - name: Install cargo-ndk
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-ndk
+
+      - name: Setup Android NDK
+        id: setup-ndk
+        uses: nttld/setup-ndk@v1
+        with:
+          ndk-version: r26d
+          link-to-sdk: false
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Rust FFI library for Android ABIs
+        env:
+          ANDROID_NDK_HOME: ${{ steps.setup-ndk.outputs.ndk-path }}
+          # Set repository variable ENABLE_NATIVE_ML=true to compile with
+          # native Whisper / ONNX Runtime bindings (--features engine_ml/whisper-native,engine_ml/ort-native).
+          ENABLE_NATIVE_ML: ${{ vars.ENABLE_NATIVE_ML || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$ENABLE_NATIVE_ML" = "true" ]; then
+            set -- --features engine_ml/whisper-native,engine_ml/ort-native
+          else
+            set --
+          fi
+          mkdir -p app/android/app/src/main/jniLibs
+          cargo ndk \
+            -t arm64-v8a \
+            -t armeabi-v7a \
+            -o app/android/app/src/main/jniLibs \
+            build --release -p kadr_ffi "$@"
+
+      - name: Configure Android release signing
+        id: signing
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "${ANDROID_KEYSTORE_BASE64:-}" ]; then
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::ANDROID_KEYSTORE_BASE64 is not set. Building with debug signing fallback. See docs/SIGNING.md to enable release signing."
+            {
+              echo "### Android signing"
+              echo "Secret \`ANDROID_KEYSTORE_BASE64\` is not configured. Built APK/AAB with debug signing fallback so this run completes cleanly."
+              echo "Follow \`docs/SIGNING.md\` to configure release signing before publishing to users."
+            } >> "$GITHUB_STEP_SUMMARY"
+            exit 0
+          fi
+
+          if [ -z "${ANDROID_KEYSTORE_PASSWORD:-}" ] || [ -z "${ANDROID_KEY_ALIAS:-}" ] || [ -z "${ANDROID_KEY_PASSWORD:-}" ]; then
+            echo "::error::ANDROID_KEYSTORE_BASE64 is set, but one or more of ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS, ANDROID_KEY_PASSWORD are missing."
+            exit 1
+          fi
+
+          KEYSTORE_FILE="${RUNNER_TEMP}/release-keystore.jks"
+          printf '%s' "$ANDROID_KEYSTORE_BASE64" | tr -d '[:space:]' | base64 --decode > "$KEYSTORE_FILE"
+          chmod 600 "$KEYSTORE_FILE"
+
+          {
+            echo "KEYSTORE_PATH=${KEYSTORE_FILE}"
+            echo "KEYSTORE_PASSWORD=${ANDROID_KEYSTORE_PASSWORD}"
+            echo "KEY_ALIAS=${ANDROID_KEY_ALIAS}"
+            echo "KEY_PASSWORD=${ANDROID_KEY_PASSWORD}"
+          } >> "$GITHUB_ENV"
+
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+          echo "Release keystore decoded and ready."
+
+      - name: Bootstrap missing Android Gradle wrapper
+        run: |
+          set -euo pipefail
+          if [ ! -f app/android/gradlew ]; then
+            echo "app/android/gradlew is missing; bootstrapping Gradle wrapper from temporary Flutter project."
+            SCAFFOLD_DIR="${RUNNER_TEMP}/flutter-android-scaffold"
+            rm -rf "$SCAFFOLD_DIR"
+            flutter create --no-pub --platforms=android --org com.kadr --project-name kadr_studio "$SCAFFOLD_DIR"
+            if [ ! -f app/android/gradlew ] && [ -f "${SCAFFOLD_DIR}/android/gradlew" ]; then
+              cp "${SCAFFOLD_DIR}/android/gradlew" app/android/gradlew
+            fi
+            if [ ! -f app/android/gradlew.bat ] && [ -f "${SCAFFOLD_DIR}/android/gradlew.bat" ]; then
+              cp "${SCAFFOLD_DIR}/android/gradlew.bat" app/android/gradlew.bat
+            fi
+            if [ ! -d app/android/gradle/wrapper ] && [ -d "${SCAFFOLD_DIR}/android/gradle/wrapper" ]; then
+              mkdir -p app/android/gradle
+              cp -R "${SCAFFOLD_DIR}/android/gradle/wrapper" app/android/gradle/wrapper
+            fi
+            rm -rf "$SCAFFOLD_DIR"
+          fi
+          if [ -f app/android/gradlew ]; then
+            chmod +x app/android/gradlew
+          fi
+
+      - name: Fetch starter Cyrillic+Latin fonts
+        run: bash scripts/fetch_starter_fonts.sh
+
+      - name: Guardrail — ensure no ML weights in app/assets
+        run: |
+          set -euo pipefail
+          FOUND="$(find app/assets -type f \( -iname '*.bin' -o -iname '*.onnx' -o -iname '*.ggml' -o -iname '*.gguf' -o -iname '*.tflite' \) || true)"
+          if [ -n "$FOUND" ]; then
+            echo "::error::ML weight files must not be bundled in base app/assets/:"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "OK: no ML weight files found in app/assets/."
+
+      - name: Build universal APK and AAB
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build apk --release
+          flutter build appbundle --release
+
+      - name: Collect Android artifacts
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp app/build/app/outputs/flutter-apk/app-release.apk "dist/KadrStudio-${TAG}-android-universal.apk"
+          cp app/build/app/outputs/bundle/release/app-release.aab "dist/KadrStudio-${TAG}-android.aab"
+          ls -lh dist/
+
+      - name: Guardrail — ensure no ML weights in APK or AAB
+        run: |
+          set -euo pipefail
+          for ARCHIVE in "dist/KadrStudio-${TAG}-android-universal.apk" "dist/KadrStudio-${TAG}-android.aab"; do
+            MATCHES="$(unzip -Z1 "$ARCHIVE" \
+              | grep -iE '\.(bin|onnx|ggml|gguf|tflite)$' \
+              | grep -vE '(^|/)AssetManifest\.bin$|(^|/)DebugProbesKt\.bin$' || true)"
+            if [ -n "$MATCHES" ]; then
+              echo "::error::ML weight files detected inside ${ARCHIVE}:"
+              echo "$MATCHES"
+              exit 1
+            fi
+          done
+          echo "OK: no ML weight files bundled in APK or AAB."
+
+      - name: Remove temporary keystore
+        if: always()
+        run: rm -f "${RUNNER_TEMP}/release-keystore.jks"
+
+      - name: Upload Android artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-release
+          path: |
+            dist/KadrStudio-*-android-universal.apk
+            dist/KadrStudio-*-android.aab
+          if-no-files-found: error
+
+  build-ios:
+    name: Build iOS (unsigned IPA)
+    needs: prepare
+    runs-on: macos-latest
+    timeout-minutes: 45
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain for iOS target
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - name: Cache Cargo dependencies and build output
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ios
+
+      - name: Install Flutter
+        uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Build Rust FFI static library for iOS
+        env:
+          # Set repository variable ENABLE_NATIVE_ML=true to compile with
+          # native Whisper / ONNX Runtime bindings (--features engine_ml/whisper-native,engine_ml/ort-native).
+          ENABLE_NATIVE_ML: ${{ vars.ENABLE_NATIVE_ML || 'false' }}
+        run: |
+          set -euo pipefail
+          if [ "$ENABLE_NATIVE_ML" = "true" ]; then
+            set -- --features engine_ml/whisper-native,engine_ml/ort-native
+          else
+            set --
+          fi
+          cargo build --release --target aarch64-apple-ios -p kadr_ffi "$@"
+          mkdir -p app/ios/Runner/Frameworks
+          cp target/aarch64-apple-ios/release/libkadr_ffi.a app/ios/Runner/Frameworks/libkadr_ffi.a
+
+      - name: Bootstrap missing iOS Xcode host project
+        run: |
+          set -euo pipefail
+          if [ ! -d app/ios/Runner.xcodeproj ]; then
+            echo "app/ios/Runner.xcodeproj is missing; bootstrapping iOS host files from temporary Flutter project."
+            SCAFFOLD_DIR="${RUNNER_TEMP}/flutter-ios-scaffold"
+            rm -rf "$SCAFFOLD_DIR"
+            flutter create --no-pub --platforms=ios --org com.kadr --project-name kadr_studio "$SCAFFOLD_DIR"
+            for item in Runner.xcodeproj Runner.xcworkspace Flutter; do
+              if [ ! -e "app/ios/${item}" ] && [ -e "${SCAFFOLD_DIR}/ios/${item}" ]; then
+                cp -R "${SCAFFOLD_DIR}/ios/${item}" "app/ios/${item}"
+              fi
+            done
+            mkdir -p app/ios/Runner
+            for item in Runner-Bridging-Header.h Assets.xcassets Base.lproj; do
+              if [ ! -e "app/ios/Runner/${item}" ] && [ -e "${SCAFFOLD_DIR}/ios/Runner/${item}" ]; then
+                cp -R "${SCAFFOLD_DIR}/ios/Runner/${item}" "app/ios/Runner/${item}"
+              fi
+            done
+            rm -rf "$SCAFFOLD_DIR"
+
+            RUBY_BIN="$(command -v ruby)"
+            if ! "$RUBY_BIN" -e "require 'xcodeproj'" >/dev/null 2>&1; then
+              gem install xcodeproj --no-document --user-install
+              GEM_USER_DIR="$("$RUBY_BIN" -e 'print Gem.user_dir')"
+              export GEM_PATH="${GEM_USER_DIR}:${GEM_PATH:-}"
+            fi
+
+            "$RUBY_BIN" - <<'RUBY'
+          require 'xcodeproj'
+
+          project_path = File.expand_path('app/ios/Runner.xcodeproj')
+          project = Xcodeproj::Project.open(project_path)
+          target = project.targets.find { |t| t.name == 'Runner' } || project.targets.first
+          raise 'Runner target not found in Runner.xcodeproj' unless target
+
+          runner_group = project.main_group.find_subpath('Runner', true)
+
+          %w[VideoToolboxBridge.swift AVAudioBridge.swift MemoryWarningObserver.swift].each do |filename|
+            full_path = File.expand_path(File.join('app/ios/Runner', filename))
+            next unless File.exist?(full_path)
+
+            existing = runner_group.files.find { |f| f.path == filename || f.name == filename }
+            file_ref = existing || runner_group.new_file(filename)
+            already_in_build = target.source_build_phase.files_references.any? { |f| f.path == filename || f.name == filename }
+            target.source_build_phase.add_file_reference(file_ref) unless already_in_build
+          end
+
+          target.build_configurations.each do |config|
+            lib_paths = case config.build_settings['LIBRARY_SEARCH_PATHS']
+                        when Array then config.build_settings['LIBRARY_SEARCH_PATHS'].dup
+                        when String then [config.build_settings['LIBRARY_SEARCH_PATHS']]
+                        else ['$(inherited)']
+                        end
+            lib_paths.unshift('$(inherited)') unless lib_paths.include?('$(inherited)')
+            lib_paths << '$(PROJECT_DIR)/Runner/Frameworks' unless lib_paths.include?('$(PROJECT_DIR)/Runner/Frameworks')
+            config.build_settings['LIBRARY_SEARCH_PATHS'] = lib_paths
+
+            ld_flags = case config.build_settings['OTHER_LDFLAGS']
+                       when Array then config.build_settings['OTHER_LDFLAGS'].dup
+                       when String then [config.build_settings['OTHER_LDFLAGS']]
+                       else ['$(inherited)']
+                       end
+            ld_flags.unshift('$(inherited)') unless ld_flags.include?('$(inherited)')
+            ld_flags << '-lkadr_ffi' unless ld_flags.include?('-lkadr_ffi')
+            config.build_settings['OTHER_LDFLAGS'] = ld_flags
+          end
+
+          project.save
+          puts 'Updated Runner.xcodeproj with Swift bridge sources and libkadr_ffi.a linker settings.'
+          RUBY
+          fi
+
+      - name: Fetch starter Cyrillic+Latin fonts
+        run: bash scripts/fetch_starter_fonts.sh
+
+      - name: Guardrail — ensure no ML weights in app/assets
+        run: |
+          set -euo pipefail
+          FOUND="$(find app/assets -type f \( -iname '*.bin' -o -iname '*.onnx' -o -iname '*.ggml' -o -iname '*.gguf' -o -iname '*.tflite' \) || true)"
+          if [ -n "$FOUND" ]; then
+            echo "::error::ML weight files must not be bundled in base app/assets/:"
+            echo "$FOUND"
+            exit 1
+          fi
+          echo "OK: no ML weight files found in app/assets/."
+
+      - name: Build unsigned iOS app bundle
+        working-directory: app
+        run: |
+          set -euo pipefail
+          flutter pub get
+          flutter build ios --release --no-codesign
+
+      - name: Package IPA
+        run: |
+          set -euo pipefail
+          IPA_STAGE="${RUNNER_TEMP}/ipa-stage"
+          rm -rf "$IPA_STAGE"
+          mkdir -p "${IPA_STAGE}/Payload" dist
+          cp -R app/build/ios/iphoneos/Runner.app "${IPA_STAGE}/Payload/"
+          (cd "$IPA_STAGE" && zip -qry "${GITHUB_WORKSPACE}/dist/KadrStudio-${TAG}-ios.ipa" Payload)
+          rm -rf "$IPA_STAGE"
+          ls -lh dist/
+
+      - name: Guardrail — ensure no ML weights in Runner.app or IPA
+        run: |
+          set -euo pipefail
+          FOUND_APP="$(find app/build/ios/iphoneos/Runner.app -type f \( -iname '*.bin' -o -iname '*.onnx' -o -iname '*.ggml' -o -iname '*.gguf' -o -iname '*.tflite' \) ! -name 'AssetManifest.bin' || true)"
+          if [ -n "$FOUND_APP" ]; then
+            echo "::error::ML weight files detected inside Runner.app:"
+            echo "$FOUND_APP"
+            exit 1
+          fi
+          MATCHES_IPA="$(unzip -Z1 "dist/KadrStudio-${TAG}-ios.ipa" \
+            | grep -iE '\.(bin|onnx|ggml|gguf|tflite)$' \
+            | grep -vE '(^|/)AssetManifest\.bin$' || true)"
+          if [ -n "$MATCHES_IPA" ]; then
+            echo "::error::ML weight files detected inside IPA:"
+            echo "$MATCHES_IPA"
+            exit 1
+          fi
+          echo "OK: no ML weight files bundled in Runner.app or IPA."
+
+      - name: Upload iOS artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-release
+          path: dist/KadrStudio-*-ios.ipa
+          if-no-files-found: error
+
+  release:
+    name: Publish GitHub Release
+    needs: [prepare, build-android, build-ios]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    env:
+      TAG: ${{ needs.prepare.outputs.tag }}
+      ANDROID_SIGNED: ${{ needs.build-android.outputs.signed }}
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate and verify SHA-256 checksums
+        working-directory: dist
+        run: |
+          set -euo pipefail
+          sha256sum KadrStudio-* > SHA256SUMS.txt
+          sha256sum -c SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Generate release notes
+        run: |
+          set -euo pipefail
+          if [ "$ANDROID_SIGNED" = "true" ]; then
+            SIGN_NOTE_RU="Android-сборка подписана релизным ключом."
+            SIGN_NOTE_EN="Android artifacts are signed with the release keystore."
+          else
+            SIGN_NOTE_RU="Android-сборка выполнена с отладочной подписью (секреты релиза ещё не заданы — см. docs/SIGNING.md)."
+            SIGN_NOTE_EN="Android artifacts use the debug signing fallback (release secrets are not configured yet — see docs/SIGNING.md)."
+          fi
+
+          cat > "${RUNNER_TEMP}/release-notes.md" <<EOF
+          ## Kadr Studio ${TAG}
+
+          ### Русский
+          - \`KadrStudio-${TAG}-android-universal.apk\` — универсальный установщик для Android 8.0+ (arm64-v8a и armeabi-v7a).
+          - \`KadrStudio-${TAG}-android.aab\` — пакет для публикации в Google Play.
+          - \`KadrStudio-${TAG}-ios.ipa\` — неподписанный пакет для iOS 15.0+ (установка через AltStore, SideStore, Sideloadly или переподпись в Xcode / TestFlight).
+          - \`SHA256SUMS.txt\` — контрольные суммы всех файлов релиза.
+
+          ${SIGN_NOTE_RU}
+
+          ### English
+          - \`KadrStudio-${TAG}-android-universal.apk\` — universal installer for Android 8.0+ (arm64-v8a and armeabi-v7a).
+          - \`KadrStudio-${TAG}-android.aab\` — bundle for Google Play uploads.
+          - \`KadrStudio-${TAG}-ios.ipa\` — unsigned package for iOS 15.0+ (install via AltStore, SideStore, Sideloadly, or re-sign in Xcode / TestFlight).
+          - \`SHA256SUMS.txt\` — SHA-256 checksums for all release assets.
+
+          ${SIGN_NOTE_EN}
+          EOF
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: Kadr Studio ${{ env.TAG }}
+          body_path: ${{ runner.temp }}/release-notes.md
+          files: |
+            dist/KadrStudio-${{ env.TAG }}-android-universal.apk
+            dist/KadrStudio-${{ env.TAG }}-android.aab
+            dist/KadrStudio-${{ env.TAG }}-ios.ipa
+            dist/SHA256SUMS.txt

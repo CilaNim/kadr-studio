@@ -1,0 +1,670 @@
+//! Core non-destructive timeline model, speed curves, keyframes, undo/redo commands,
+//! and atomic autosave/template persistence for Kadr Studio.
+
+pub mod autosave;
+pub mod commands;
+pub mod error;
+pub mod keyframes;
+pub mod model;
+pub mod speed;
+pub mod time;
+
+pub use autosave::{
+    autosave_path_for, discard_recovery, export_template, from_json_bytes, from_json_str,
+    from_msgpack_bytes, has_recovery_file, instantiate_template, load_for_recovery, load_project,
+    save_autosave_atomic, save_project_atomic, template_from_json, template_from_msgpack,
+    template_to_json, template_to_msgpack, to_json_bytes, to_json_string, to_msgpack_bytes,
+    write_atomic, AutosaveScheduler, ProjectTemplate, RecoveryLoad, SerializationFormat,
+    TemplateSlotBinding, DEFAULT_AUTOSAVE_INTERVAL_MS,
+};
+pub use commands::{
+    CommandStack, TimelineCommand, TrimEdge, DEFAULT_UNDO_DEPTH, MIN_UNDO_DEPTH,
+};
+pub use error::TimelineError;
+pub use keyframes::{
+    ClipKeyframes, Easing, Interpolate, Keyframe, KeyframeProperty, KeyframeTrack, KeyframeValue,
+    Vec2,
+};
+pub use model::{
+    AspectRatio, AudioClipConfig, AudioTrack, AudioTrackKind, BlendMode, CanvasBackground,
+    CanvasConfig, ChromaKeyConfig, Clip, ClipId, ClipKind, ColorAdjust, ColorGrade, CropRect,
+    CurvePoint, CutoutConfig, FitMode, FxConfig, FxType, HslAdjustment, HslChannel, HslConfig,
+    LutConfig,
+    MainTrack, MaskConfig, MaskShape, MediaId, OverlayTrack, OverlayTrackKind, Project, RgbCurves,
+    TemplateSlot, TextAnimation, TextAnimationType, TextBackground, TextGradient, TextShadow,
+    TextStroke, TextStyleConfig, TrackId, TrackLocation, Transform, TransitionConfig,
+    TransitionType, VoiceChangerPreset, MAX_AUDIO_VOLUME, MAX_RGB_CURVE_POINTS, MIN_AUDIO_VOLUME,
+    PROJECT_SCHEMA_VERSION,
+};
+pub use speed::{
+    SpeedConfig, SpeedControlPoint, SpeedPreset, MAX_CURVE_POINTS, MAX_SPEED, MIN_CURVE_POINTS,
+    MIN_SPEED, SPEED_STEP,
+};
+pub use time::{RationalFps, TimeUs, FREEZE_FRAME_DURATION_US, MICROS_PER_SEC};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_project() -> Project {
+        Project::new(
+            "Test Project",
+            CanvasConfig::with_aspect(AspectRatio::Portrait9x16, RationalFps::FPS_30),
+        )
+    }
+
+    fn secs(s: f64) -> TimeUs {
+        TimeUs::from_secs_f64(s)
+    }
+
+    #[test]
+    fn timecode_snap_and_format_roundtrip() {
+        let fps = RationalFps::FPS_30;
+        let t = TimeUs::from_micros(12_410_000);
+        let snapped = t.snap_to_frame(fps);
+        let frame = fps.time_to_frame(snapped);
+        assert_eq!(frame, 372);
+        let tc = snapped.format_timecode(fps);
+        assert_eq!(tc, "00:12.12");
+        let parsed = TimeUs::parse_timecode(&tc, fps).expect("valid timecode");
+        assert_eq!(parsed, snapped);
+
+        let neg = TimeUs::from_secs_f64(-2.5);
+        assert_eq!(neg.format_timecode(fps), "-00:02.15");
+    }
+
+    #[test]
+    fn speed_regular_step_and_duration() {
+        assert!((SpeedConfig::step_rate(1.0, 1) - 1.05).abs() < 1e-9);
+        assert!((SpeedConfig::step_rate(0.1, -5) - MIN_SPEED).abs() < 1e-9);
+        assert!((SpeedConfig::step_rate(7.95, 5) - MAX_SPEED).abs() < 1e-9);
+
+        let half = SpeedConfig::regular(0.5, true).expect("valid");
+        assert_eq!(half.output_duration_us(secs(4.0)), secs(8.0));
+        let fast = SpeedConfig::regular(2.0, false).expect("valid");
+        assert_eq!(fast.output_duration_us(secs(4.0)), secs(2.0));
+        assert!(SpeedConfig::regular(0.05, true).is_err());
+        assert!(SpeedConfig::regular(9.0, true).is_err());
+    }
+
+    #[test]
+    fn bezier_speed_integration_and_inverse_accuracy() {
+        let src_dur = secs(10.0);
+        for preset in [
+            SpeedPreset::Montage,
+            SpeedPreset::Hero,
+            SpeedPreset::Bullet,
+            SpeedPreset::JumpCut,
+            SpeedPreset::FlashIn,
+            SpeedPreset::FlashOut,
+        ] {
+            let curve = SpeedConfig::from_preset(preset);
+            let out_dur = curve.output_duration_us(src_dur);
+            assert!(out_dur.0 > 0);
+
+            // Check that curve speed never leaves [MIN_SPEED, MAX_SPEED].
+            for i in 0..=100 {
+                let u = i as f64 / 100.0;
+                let v = curve.speed_at(u);
+                assert!(
+                    (MIN_SPEED..=MAX_SPEED).contains(&v),
+                    "preset {preset:?} out of bounds at u={u}: v={v}"
+                );
+            }
+
+            // Verify forward -> inverse roundtrip accuracy (< 5 microseconds on a 10s clip).
+            for i in 0..=20 {
+                let src_off = TimeUs((src_dur.0 * i) / 20);
+                let out_off = curve.source_to_output_us(src_off, src_dur);
+                let back_src = curve.output_to_source_us(out_off, src_dur);
+                let err = (back_src.0 - src_off.0).abs();
+                assert!(
+                    err <= 5,
+                    "preset {preset:?} roundtrip err={err}us at src_off={src_off}"
+                );
+            }
+        }
+
+        // Cross-check quadrature against dense midpoint Riemann sum for Hero curve.
+        let hero = SpeedConfig::from_preset(SpeedPreset::Hero);
+        let gl_integral = hero.integrate_inverse_speed(1.0);
+        let n = 20_000;
+        let mut riemann = 0.0_f64;
+        for i in 0..n {
+            let u = (i as f64 + 0.5) / n as f64;
+            riemann += (1.0 / hero.speed_at(u)) / n as f64;
+        }
+        assert!(
+            (gl_integral - riemann).abs() < 1e-5,
+            "GL16={gl_integral} vs Riemann={riemann}"
+        );
+    }
+
+    #[test]
+    fn speed_curve_split_preserves_total_duration() {
+        let src_dur = secs(8.0);
+        let curve = SpeedConfig::from_preset(SpeedPreset::Bullet);
+        let total_out = curve.output_duration_us(src_dur);
+
+        let f = 0.37;
+        let left_src = TimeUs((src_dur.0 as f64 * f).round() as i64);
+        let right_src = src_dur - left_src;
+
+        let (left_curve, right_curve) = curve.split_at_fraction(f);
+        let split_sum = left_curve.output_duration_us(left_src)
+            + right_curve.output_duration_us(right_src);
+
+        // Allow small tolerance because re-fitting tangents at the split node slightly changes slope.
+        let rel_err = (split_sum.0 - total_out.0).abs() as f64 / total_out.0 as f64;
+        assert!(
+            rel_err < 0.03,
+            "total={total_out}, split_sum={split_sum}, rel_err={rel_err}"
+        );
+    }
+
+    #[test]
+    fn keyframes_toggle_evaluate_and_split() {
+        let mut track = KeyframeTrack::<f64>::new();
+        assert!(track.toggle_at(secs(0.0), 1.0, TimeUs::from_millis(20), Easing::Linear));
+        assert!(track.toggle_at(secs(4.0), 2.0, TimeUs::from_millis(20), Easing::Linear));
+        assert_eq!(track.len(), 2);
+        assert!((track.evaluate(secs(2.0)).expect("val") - 1.5).abs() < 1e-6);
+
+        let (left, right) = track.split_at(secs(2.0));
+        assert_eq!(left.len(), 2);
+        assert_eq!(right.len(), 2);
+        assert!((left.evaluate(secs(2.0)).expect("left end") - 1.5).abs() < 1e-6);
+        assert!((right.evaluate(secs(0.0)).expect("right start") - 1.5).abs() < 1e-6);
+        assert!((right.evaluate(secs(2.0)).expect("right end") - 2.0).abs() < 1e-6);
+
+        // Toggle off existing keyframe within tolerance.
+        assert!(!track.toggle_at(secs(4.01), 9.0, TimeUs::from_millis(20), Easing::Linear));
+        assert_eq!(track.len(), 1);
+    }
+
+    #[test]
+    fn main_track_ripple_invariants() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let c1 = Clip::new_video(MediaId::new(), secs(3.0));
+        let c2 = Clip::new_video(MediaId::new(), secs(5.0));
+        let c3 = Clip::new_video(MediaId::new(), secs(2.0));
+        let id2 = c2.id;
+        let id3 = c3.id;
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c1 })
+            .unwrap();
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c2 })
+            .unwrap();
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c3 })
+            .unwrap();
+        assert!(proj.main_track.check_ripple_invariant());
+        assert_eq!(proj.main_track.total_duration_us(), secs(10.0));
+
+        // Delete middle clip -> magnetic ripple closes the gap.
+        stack
+            .execute(&mut proj, TimelineCommand::DeleteClip { clip_id: id2 })
+            .unwrap();
+        assert!(proj.main_track.check_ripple_invariant());
+        assert_eq!(proj.main_track.total_duration_us(), secs(5.0));
+        assert_eq!(proj.main_track.clips[1].timeline_start_us, secs(3.0));
+
+        // Reorder last clip to front.
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ReorderMainClip {
+                    clip_id: id3,
+                    to_index: 0,
+                },
+            )
+            .unwrap();
+        assert!(proj.main_track.check_ripple_invariant());
+        assert_eq!(proj.main_track.clips[0].id, id3);
+        assert_eq!(proj.main_track.clips[1].timeline_start_us, secs(2.0));
+
+        // Undo reorder + delete.
+        assert!(stack.undo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips[1].id, id3);
+        assert!(proj.main_track.check_ripple_invariant());
+
+        assert!(stack.undo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips.len(), 3);
+        assert_eq!(proj.main_track.total_duration_us(), secs(10.0));
+        assert!(proj.main_track.check_ripple_invariant());
+    }
+
+    #[test]
+    fn split_preserves_keyframes_and_speed_curve() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let mut clip = Clip::new_video(MediaId::new(), secs(6.0));
+        clip.speed = SpeedConfig::from_preset(SpeedPreset::Montage);
+        let orig_dur = clip.timeline_duration_us();
+        let split_at = TimeUs(orig_dur.0 / 2);
+        clip.keyframes.opacity.set(TimeUs::ZERO, 0.0, Easing::Linear);
+        clip.keyframes.opacity.set(orig_dur, 1.0, Easing::Linear);
+        clip.audio.beat_markers = vec![TimeUs(orig_dur.0 / 4), TimeUs((orig_dur.0 * 3) / 4)];
+        let orig_id = clip.id;
+        let right_id = ClipId::new();
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::SplitClip {
+                    clip_id: orig_id,
+                    at_timeline_us: split_at,
+                    new_clip_id: right_id,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(proj.main_track.clips.len(), 2);
+        assert!(proj.main_track.check_ripple_invariant());
+
+        let left = &proj.main_track.clips[0];
+        let right = &proj.main_track.clips[1];
+        assert_eq!(left.audio.beat_markers.len(), 1);
+        assert_eq!(right.audio.beat_markers.len(), 1);
+        assert!(right.audio.beat_markers[0] > TimeUs::ZERO);
+
+        let left_end_opa = left
+            .keyframes
+            .opacity
+            .evaluate(left.timeline_duration_us())
+            .expect("left opacity");
+        let right_start_opa = right
+            .keyframes
+            .opacity
+            .evaluate(TimeUs::ZERO)
+            .expect("right opacity");
+        assert!((left_end_opa - 0.5).abs() < 0.01);
+        assert!((right_start_opa - 0.5).abs() < 0.01);
+
+        // Undo restores original single clip intact.
+        stack.undo(&mut proj).unwrap();
+        assert_eq!(proj.main_track.clips.len(), 1);
+        assert_eq!(proj.main_track.clips[0].timeline_duration_us(), orig_dur);
+    }
+
+    #[test]
+    fn replace_clip_preserves_grade_speed_mask_and_keyframes() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let mut clip = Clip::new_video(MediaId::new(), secs(4.0));
+        clip.speed = SpeedConfig::regular(1.5, true).unwrap();
+        clip.color_grade.adjust.exposure = 0.75;
+        clip.color_grade.adjust.contrast = 0.3;
+        clip.mask = Some(MaskConfig {
+            shape: MaskShape::Heart,
+            invert: true,
+            feather: 0.2,
+            ..MaskConfig::default()
+        });
+        clip.keyframes.scale.set(TimeUs::ZERO, 1.0, Easing::EaseInOut);
+        clip.keyframes.scale.set(secs(2.0), 1.4, Easing::Linear);
+
+        let orig_dur = clip.timeline_duration_us();
+        let orig_grade = clip.color_grade.clone();
+        let orig_speed = clip.speed.clone();
+        let orig_mask = clip.mask;
+        let orig_kf = clip.keyframes.clone();
+        let clip_id = clip.id;
+        let new_media = MediaId::new();
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ReplaceClip {
+                    clip_id,
+                    new_media_ref: new_media,
+                    new_media_duration_us: Some(secs(10.0)),
+                    new_source_in_us: Some(secs(1.0)),
+                },
+            )
+            .unwrap();
+
+        let updated = &proj.main_track.clips[0];
+        assert_eq!(updated.media_ref, Some(new_media));
+        assert_eq!(updated.timeline_duration_us(), orig_dur);
+        assert_eq!(updated.color_grade, orig_grade);
+        assert_eq!(updated.speed, orig_speed);
+        assert_eq!(updated.mask, orig_mask);
+        assert_eq!(updated.keyframes, orig_kf);
+    }
+
+    #[test]
+    fn freeze_frame_inserts_3s_static_clip() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let clip = Clip::new_video(MediaId::new(), secs(5.0));
+        let orig_id = clip.id;
+        let freeze_id = ClipId::new();
+        let tail_id = ClipId::new();
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::FreezeFrame {
+                    clip_id: orig_id,
+                    at_timeline_us: secs(2.0),
+                    freeze_clip_id: freeze_id,
+                    tail_clip_id: tail_id,
+                },
+            )
+            .unwrap();
+
+        assert_eq!(proj.main_track.clips.len(), 3);
+        assert!(proj.main_track.check_ripple_invariant());
+        let frozen = &proj.main_track.clips[1];
+        assert_eq!(frozen.id, freeze_id);
+        assert!(frozen.frozen);
+        assert!(frozen.audio.muted);
+        assert_eq!(frozen.timeline_duration_us(), FREEZE_FRAME_DURATION_US);
+        assert_eq!(proj.main_track.total_duration_us(), secs(8.0));
+
+        stack.undo(&mut proj).unwrap();
+        assert_eq!(proj.main_track.clips.len(), 1);
+        assert_eq!(proj.main_track.total_duration_us(), secs(5.0));
+    }
+
+    #[test]
+    fn undo_redo_120_step_roundtrip() {
+        let mut proj = sample_project();
+        let stack = CommandStack::new(50); // must clamp up to MIN_UNDO_DEPTH (100)
+        assert_eq!(stack.max_depth(), MIN_UNDO_DEPTH);
+
+        let mut stack = CommandStack::new(150);
+        let clip = Clip::new_video(MediaId::new(), secs(10.0));
+        let cid = clip.id;
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+
+        let mut snapshots = Vec::with_capacity(120);
+        for i in 1..=120 {
+            let tr = Transform {
+                position_x: i as f64 * 0.005,
+                ..Transform::default()
+            };
+            stack
+                .execute(
+                    &mut proj,
+                    TimelineCommand::SetTransform {
+                        clip_id: cid,
+                        transform: tr,
+                    },
+                )
+                .unwrap();
+            snapshots.push(tr.position_x);
+        }
+
+        assert_eq!(stack.undo_len(), 121);
+        let final_pos = proj.main_track.clips[0].transform.position_x;
+        assert!((final_pos - snapshots[119]).abs() < 1e-9);
+
+        // Undo all 120 transform steps.
+        for _ in 0..120 {
+            assert!(stack.undo(&mut proj).unwrap());
+        }
+        assert!(proj.main_track.clips[0].transform.position_x.abs() < 1e-9);
+        assert_eq!(stack.redo_len(), 120);
+
+        // Redo all 120 transform steps.
+        for _ in 0..120 {
+            assert!(stack.redo(&mut proj).unwrap());
+        }
+        assert!((proj.main_track.clips[0].transform.position_x - final_pos).abs() < 1e-9);
+        assert_eq!(stack.redo_len(), 0);
+    }
+
+    #[test]
+    fn autosave_recovery_and_template_roundtrip() {
+        let dir = std::env::temp_dir().join(format!("kadr_timeline_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let project_path = dir.join("demo.kadr");
+
+        let mut proj = sample_project();
+        proj.modified_at_epoch_ms = 1_000;
+        let mut clip = Clip::new_video(MediaId::new(), secs(4.0));
+        clip.color_grade.adjust.saturation = 0.4;
+        clip.template_slot = Some(TemplateSlot {
+            slot_id: "hero_shot".to_string(),
+            label: "Hero Clip".to_string(),
+            expected_duration_us: secs(4.0),
+            accepts_video: true,
+            accepts_photo: true,
+            required: true,
+        });
+        proj.main_track.clips.push(clip);
+        proj.reflow_main();
+
+        // Save base project (MsgPack).
+        save_project_atomic(&proj, &project_path, SerializationFormat::MsgPack).unwrap();
+
+        // Autosave scheduler check (5s interval).
+        let mut sched = AutosaveScheduler::default();
+        assert!(!sched.should_save(10_000));
+        sched.mark_dirty(10_000);
+        assert!(!sched.should_save(14_999));
+        assert!(sched.should_save(15_000));
+
+        // Write newer autosave.
+        let mut dirty_proj = proj.clone();
+        dirty_proj.name = "Recovered Name".to_string();
+        dirty_proj.modified_at_epoch_ms = 6_000;
+        save_autosave_atomic(&dirty_proj, &project_path, SerializationFormat::MsgPack).unwrap();
+        sched.record_saved(15_000);
+        assert!(has_recovery_file(&project_path));
+
+        let loaded = load_for_recovery(&project_path, SerializationFormat::MsgPack)
+            .unwrap()
+            .expect("project loaded");
+        assert!(loaded.recovered_from_autosave);
+        assert_eq!(loaded.project.name, "Recovered Name");
+
+        // Template export/import preserving grade & duration with replaceable slot.
+        let tpl = export_template(&proj, "Reel Template", "Demo template");
+        assert_eq!(tpl.slots.len(), 1);
+        assert!(tpl.project.main_track.clips[0].media_ref.is_none());
+        let tpl_json = template_to_json(&tpl).unwrap();
+        let tpl_parsed = template_from_json(&tpl_json).unwrap();
+
+        let new_media = MediaId::new();
+        let instantiated = instantiate_template(
+            &tpl_parsed,
+            &[TemplateSlotBinding {
+                slot_id: "hero_shot".to_string(),
+                media_ref: new_media,
+                source_in_us: Some(TimeUs::ZERO),
+                media_duration_us: Some(secs(9.0)),
+            }],
+        )
+        .unwrap();
+        assert_eq!(instantiated.main_track.clips[0].media_ref, Some(new_media));
+        assert_eq!(
+            instantiated.main_track.clips[0].timeline_duration_us(),
+            secs(4.0)
+        );
+        assert!(
+            (instantiated.main_track.clips[0].color_grade.adjust.saturation - 0.4).abs() < 1e-6
+        );
+
+        // Missing required slot fails cleanly.
+        assert!(instantiate_template(&tpl_parsed, &[]).is_err());
+
+        // Cleanup temporary directory.
+        discard_recovery(&project_path).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn extract_clip_and_extract_audio_and_apply_transitions() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let c1 = Clip::new_video(MediaId::new(), secs(3.0));
+        let c2 = Clip::new_video(MediaId::new(), secs(4.0));
+        let id1 = c1.id;
+        let id2 = c2.id;
+        let ov_track = TrackId::new();
+        let aud_track = TrackId::new();
+        let aud_clip = ClipId::new();
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c1 })
+            .unwrap();
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c2 })
+            .unwrap();
+
+        // Apply transition to all main clips (index 1+).
+        let tr = TransitionConfig::new(TransitionType::Dissolve, TimeUs::from_millis(500));
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ApplyTransitionToAll {
+                    transition: Some(tr),
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips[0].transition_in, None);
+        assert_eq!(proj.main_track.clips[1].transition_in, Some(tr));
+
+        // Extract audio from clip 1.
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ExtractAudioFromVideo {
+                    clip_id: id1,
+                    target_audio_track_id: aud_track,
+                    new_audio_clip_id: aud_clip,
+                },
+            )
+            .unwrap();
+        assert!(proj.main_track.clips[0].audio.muted);
+        assert_eq!(proj.audio_tracks.len(), 1);
+        assert_eq!(proj.audio_tracks[0].clips[0].id, aud_clip);
+
+        // Extract clip 2 to overlay track.
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ExtractClip {
+                    clip_id: id2,
+                    target_overlay_track_id: ov_track,
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips.len(), 1);
+        assert_eq!(proj.overlay_tracks.len(), 1);
+        assert_eq!(proj.overlay_tracks[0].clips[0].timeline_start_us, secs(3.0));
+
+        // Undo both extractions.
+        stack.undo(&mut proj).unwrap();
+        assert_eq!(proj.main_track.clips.len(), 2);
+        assert!(proj.overlay_tracks.is_empty());
+
+        stack.undo(&mut proj).unwrap();
+        assert!(!proj.main_track.clips[0].audio.muted);
+        assert!(proj.audio_tracks.is_empty());
+    }
+
+    #[test]
+    fn set_cutout_undo_redo_and_clamping() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let clip = Clip::new_video(MediaId::new(), secs(4.0));
+        let cid = clip.id;
+        assert_eq!(clip.cutout, CutoutConfig::default());
+        assert!(!clip.cutout.enabled);
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+
+        let requested = CutoutConfig {
+            enabled: true,
+            feather: 1.8,
+            expand: -2.5,
+            invert: true,
+        };
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::SetCutout {
+                    clip_id: cid,
+                    cutout: requested,
+                },
+            )
+            .unwrap();
+
+        let updated = proj.main_track.clips[0].cutout;
+        assert!(updated.enabled);
+        assert!((updated.feather - 1.0).abs() < 1e-6);
+        assert!((updated.expand - (-1.0)).abs() < 1e-6);
+        assert!(updated.invert);
+
+        assert!(stack.undo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips[0].cutout, CutoutConfig::default());
+
+        assert!(stack.redo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips[0].cutout, updated);
+    }
+
+    #[test]
+    fn legacy_clip_json_without_cutout_deserializes_with_default() {
+        let clip = Clip::new_video(MediaId::new(), secs(3.0));
+        let mut value = serde_json::to_value(&clip).expect("serialize clip");
+        let obj = value.as_object_mut().expect("clip json object");
+        assert!(obj.remove("cutout").is_some());
+
+        let legacy_json = serde_json::to_string(&value).expect("legacy json");
+        let restored: Clip = serde_json::from_str(&legacy_json).expect("deserialize legacy clip");
+        assert_eq!(restored.cutout, CutoutConfig::default());
+        assert!(!restored.cutout.enabled);
+        assert!((restored.cutout.feather - 0.1).abs() < 1e-6);
+        assert!(restored.cutout.expand.abs() < 1e-6);
+        assert!(!restored.cutout.invert);
+    }
+
+    #[test]
+    fn transition_and_fx_expanded_variants_roundtrip() {
+        assert_eq!(TransitionType::ACTIVE_ALL.len(), 13);
+        assert_eq!(FxType::ACTIVE_ALL.len(), 12);
+
+        for tr in TransitionType::ACTIVE_ALL {
+            let json = serde_json::to_string(&tr).expect("serialize transition");
+            let back: TransitionType = serde_json::from_str(&json).expect("deserialize transition");
+            assert_eq!(back, tr);
+        }
+
+        // Legacy GlitchShake variant remains deserializable.
+        let legacy_tr: TransitionType =
+            serde_json::from_str("\"GlitchShake\"").expect("legacy GlitchShake");
+        assert_eq!(legacy_tr, TransitionType::GlitchShake);
+
+        for fx in FxType::ACTIVE_ALL {
+            let json = serde_json::to_string(&fx).expect("serialize fx");
+            let back: FxType = serde_json::from_str(&json).expect("deserialize fx");
+            assert_eq!(back, fx);
+        }
+    }
+}

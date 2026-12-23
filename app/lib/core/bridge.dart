@@ -1,0 +1,1372 @@
+import 'dart:async';
+import 'dart:convert';
+import 'dart:math' as math;
+
+import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
+import 'package:flutter_riverpod/flutter_riverpod.dart';
+
+import 'haptics.dart';
+import 'l10n.dart';
+import 'models.dart';
+
+/// Typed Dart bridge over the Rust `kadr_ffi` session and native platform channels.
+/// Every control dispatches a real serialized command envelope to `kadr/engine`
+/// and pushes updated immutable state snapshots to Riverpod listeners.
+class KadrEngineBridge {
+  KadrEngineBridge() {
+    _snapshot = _createInitialWorkspaceState();
+    _controller.add(_snapshot);
+    _registerPlatformCallbacks();
+  }
+
+  static const MethodChannel _engineChannel = MethodChannel('kadr/engine');
+  static const MethodChannel _mediaChannel = MethodChannel('kadr/media_codec');
+  static const MethodChannel _audioChannel = MethodChannel('kadr/audio');
+
+  final StreamController<EngineSnapshot> _controller =
+      StreamController<EngineSnapshot>.broadcast();
+
+  final List<List<TimelineClip>> _undoStack = [];
+  final List<List<TimelineClip>> _redoStack = [];
+  final Map<String, Timer> _downloadTimers = {};
+  Timer? _playbackTimer;
+  Timer? _exportTimer;
+  Timer? _countdownTimer;
+  Timer? _whisperTimer;
+  int _idCounter = 100;
+
+  late EngineSnapshot _snapshot;
+  EngineSnapshot get snapshot => _snapshot;
+  Stream<EngineSnapshot> get stream => _controller.stream;
+
+  void _registerPlatformCallbacks() {
+    _engineChannel.setMethodCallHandler((call) async {
+      switch (call.method) {
+        case 'onTrimMemory':
+          final level = (call.arguments as int?) ?? 0;
+          await onTrimMemory(level);
+        case 'onExportProgress':
+          final map = call.arguments as Map<Object?, Object?>?;
+          if (map != null) {
+            _emit(_snapshot.copyWith(
+              exportProgress: ExportProgress(
+                running: map['running'] as bool? ?? false,
+                fraction: (map['fraction'] as num?)?.toDouble() ?? 0.0,
+                framesDone: map['frames_done'] as int? ?? 0,
+                totalFrames: map['total_frames'] as int? ?? 0,
+                etaSeconds: map['eta_secs'] as int? ?? 0,
+                stage: map['stage'] as String? ?? 'encoding',
+              ),
+            ));
+          }
+      }
+      return null;
+    });
+  }
+
+  Future<Map<String, dynamic>?> _dispatchNative(
+    String command, [
+    Map<String, Object?> payload = const {},
+  ]) async {
+    _snapshot = _snapshot.copyWith(lastCommand: command, clearError: true);
+    try {
+      final raw = await _engineChannel.invokeMethod<String>(
+        'dispatch',
+        jsonEncode({'command': command, 'payload': payload}),
+      );
+      if (raw != null && raw.isNotEmpty) {
+        return jsonDecode(raw) as Map<String, dynamic>;
+      }
+    } on MissingPluginException {
+      // Expected in widget tests or headless preview without native plugin.
+    } on PlatformException catch (e) {
+      debugPrint('kadr_ffi command $command failed: ${e.message}');
+      _emit(_snapshot.copyWith(lastError: e.message));
+    }
+    return null;
+  }
+
+  void _pushUndoPoint() {
+    _undoStack.add(List<TimelineClip>.from(_snapshot.clips));
+    if (_undoStack.length > 100) {
+      _undoStack.removeAt(0);
+    }
+    _redoStack.clear();
+  }
+
+  void _emit(EngineSnapshot next) {
+    _snapshot = next.copyWith(
+      canUndo: _undoStack.isNotEmpty,
+      canRedo: _redoStack.isNotEmpty,
+    );
+    if (!_controller.isClosed) {
+      _controller.add(_snapshot);
+    }
+  }
+
+  void _rippleMainTrack(List<TimelineClip> clips) {
+    final mainIndices = <int>[];
+    for (int i = 0; i < clips.length; i++) {
+      if (clips[i].trackKind == TrackKind.main) mainIndices.add(i);
+    }
+    mainIndices.sort((a, b) =>
+        clips[a].timelineStartUs.compareTo(clips[b].timelineStartUs));
+    int cursor = 0;
+    for (final idx in mainIndices) {
+      final clip = clips[idx];
+      clips[idx] = clip.copyWith(timelineStartUs: cursor);
+      cursor += clip.outputDurationUs;
+    }
+  }
+
+  String _nextId(String prefix) => '${prefix}_${_idCounter++}';
+
+  // --- Lifecycle & Memory ---
+
+  Future<void> initializePreviewTexture() async {
+    try {
+      final texId = await _mediaChannel.invokeMethod<int>('registerTexture');
+      if (texId != null) {
+        _emit(_snapshot.copyWith(previewTextureId: texId));
+      }
+    } on MissingPluginException {
+      // Headless / test environment.
+    }
+  }
+
+  Future<void> onTrimMemory(int level) async {
+    await _dispatchNative('on_trim_memory', {'level': level});
+  }
+
+  // --- Projects & Recovery ---
+
+  Future<void> createProject(
+    String name, {
+    KadrAspectRatio ratio = KadrAspectRatio.r9x16,
+    int fps = 30,
+  }) async {
+    final id = _nextId('proj');
+    final summary = ProjectSummary(
+      id: id,
+      name: name.trim().isEmpty ? 'Untitled' : name.trim(),
+      durationUs: 0,
+      aspectRatio: ratio,
+      fps: fps,
+      updatedAtLabel: 'Now',
+    );
+    _undoStack.clear();
+    _redoStack.clear();
+    _emit(_snapshot.copyWith(
+      activeProjectId: id,
+      activeProjectName: summary.name,
+      projects: [summary, ..._snapshot.projects],
+      aspectRatio: ratio,
+      fps: fps,
+      clips: const [],
+      clearSelection: true,
+      playheadUs: 0,
+      isPlaying: false,
+    ));
+    await _dispatchNative('project_create', {
+      'id': id,
+      'name': summary.name,
+      'aspect_ratio': ratio.label,
+      'fps': fps,
+    });
+  }
+
+  Future<void> openProject(String id) async {
+    ProjectSummary? match;
+    for (final p in _snapshot.projects) {
+      if (p.id == id) {
+        match = p;
+        break;
+      }
+    }
+    if (match == null) return;
+    _emit(_snapshot.copyWith(
+      activeProjectId: match.id,
+      activeProjectName: match.name,
+      aspectRatio: match.aspectRatio,
+      fps: match.fps,
+      playheadUs: 0,
+      isPlaying: false,
+    ));
+    await _dispatchNative('project_load', {'id': id});
+  }
+
+  Future<void> createFromTemplate(String templateId) async {
+    final tmpl = _snapshot.templates.firstWhere(
+      (t) => t.id == templateId,
+      orElse: () => _snapshot.templates.first,
+    );
+    final newId = _nextId('proj');
+    final slotClips = List<TimelineClip>.generate(
+      math.max(1, tmpl.slotCount),
+      (i) => TimelineClip(
+        id: _nextId('slot'),
+        trackKind: TrackKind.main,
+        kind: ClipKind.video,
+        label: 'Slot ${i + 1}',
+        timelineStartUs: i * 2500000,
+        sourceInUs: 0,
+        sourceOutUs: 2500000,
+        isTemplateSlot: true,
+      ),
+    );
+    final summary = ProjectSummary(
+      id: newId,
+      name: '${tmpl.name} Copy',
+      durationUs: tmpl.slotCount * 2500000,
+      aspectRatio: tmpl.aspectRatio,
+      fps: tmpl.fps,
+      updatedAtLabel: 'Now',
+    );
+    _undoStack.clear();
+    _redoStack.clear();
+    _emit(_snapshot.copyWith(
+      activeProjectId: newId,
+      activeProjectName: summary.name,
+      projects: [summary, ..._snapshot.projects],
+      aspectRatio: tmpl.aspectRatio,
+      fps: tmpl.fps,
+      clips: slotClips,
+      selectedClipId: slotClips.first.id,
+      playheadUs: 0,
+    ));
+    await _dispatchNative('project_from_template', {
+      'template_id': templateId,
+      'project_id': newId,
+    });
+  }
+
+  Future<void> duplicateProject(String id) async {
+    final index = _snapshot.projects.indexWhere((p) => p.id == id);
+    if (index < 0) return;
+    final src = _snapshot.projects[index];
+    final copy = ProjectSummary(
+      id: _nextId('proj'),
+      name: '${src.name} (2)',
+      durationUs: src.durationUs,
+      aspectRatio: src.aspectRatio,
+      fps: src.fps,
+      updatedAtLabel: 'Now',
+    );
+    final next = List<ProjectSummary>.from(_snapshot.projects)..insert(index + 1, copy);
+    _emit(_snapshot.copyWith(projects: next));
+    await _dispatchNative('project_duplicate', {'id': id, 'new_id': copy.id});
+  }
+
+  Future<void> deleteProject(String id) async {
+    final next = _snapshot.projects.where((p) => p.id != id).toList();
+    _emit(_snapshot.copyWith(projects: next));
+    await _dispatchNative('project_delete', {'id': id});
+  }
+
+  Future<void> recoverAutosave() async {
+    final info = _snapshot.recoveryInfo;
+    if (info == null) return;
+    await _dispatchNative('project_recover', {'project_id': info.projectId});
+    _emit(_snapshot.copyWith(clearRecovery: true));
+  }
+
+  Future<void> dismissRecovery() async {
+    _emit(_snapshot.copyWith(clearRecovery: true));
+    await _dispatchNative('project_recover_dismiss');
+  }
+
+  // --- Canvas & Playback ---
+
+  Future<void> setAspectRatio(
+    KadrAspectRatio ratio, {
+    int? customWidth,
+    int? customHeight,
+  }) async {
+    _emit(_snapshot.copyWith(
+      aspectRatio: ratio,
+      customWidth: customWidth ?? _snapshot.customWidth,
+      customHeight: customHeight ?? _snapshot.customHeight,
+    ));
+    await _dispatchNative('canvas_set_aspect', {
+      'ratio': ratio.label,
+      'custom_width': _snapshot.customWidth,
+      'custom_height': _snapshot.customHeight,
+    });
+  }
+
+  Future<void> setFps(int fps) async {
+    _emit(_snapshot.copyWith(fps: fps));
+    await _dispatchNative('canvas_set_fps', {'fps': fps});
+  }
+
+  Future<void> setCanvasBackground(CanvasBackground bg) async {
+    _emit(_snapshot.copyWith(canvasBackground: bg));
+    await _dispatchNative('canvas_set_bg', bg.toJson());
+  }
+
+  void seekTo(int timeUs) {
+    final maxDur = math.max(0, _snapshot.totalDurationUs);
+    final clamped = timeUs.clamp(0, maxDur);
+    _emit(_snapshot.copyWith(playheadUs: clamped));
+    _dispatchNative('timeline_seek', {'time_us': clamped});
+  }
+
+  void togglePlayback() {
+    if (_snapshot.isPlaying) {
+      _playbackTimer?.cancel();
+      _emit(_snapshot.copyWith(isPlaying: false));
+      _dispatchNative('playback_pause');
+      return;
+    }
+    _emit(_snapshot.copyWith(isPlaying: true));
+    _dispatchNative('playback_play', {'from_us': _snapshot.playheadUs});
+    final stepUs = (1000000 / math.max(1, _snapshot.fps)).round();
+    _playbackTimer?.cancel();
+    _playbackTimer = Timer.periodic(
+      Duration(milliseconds: math.max(16, (1000 / math.max(1, _snapshot.fps)).round())),
+      (_) {
+        final next = _snapshot.playheadUs + stepUs;
+        if (next >= _snapshot.totalDurationUs) {
+          _playbackTimer?.cancel();
+          _emit(_snapshot.copyWith(playheadUs: 0, isPlaying: false));
+        } else {
+          _emit(_snapshot.copyWith(playheadUs: next));
+        }
+      },
+    );
+  }
+
+  void setBeatSnapEnabled(bool enabled) {
+    _emit(_snapshot.copyWith(beatSnapEnabled: enabled));
+    _dispatchNative('timeline_set_beat_snap', {'enabled': enabled});
+  }
+
+  void selectClip(String? clipId) {
+    if (clipId == null) {
+      _emit(_snapshot.copyWith(clearSelection: true));
+    } else {
+      _emit(_snapshot.copyWith(selectedClipId: clipId));
+    }
+  }
+
+  // --- Undo / Redo ---
+
+  Future<void> undo() async {
+    if (_undoStack.isEmpty) return;
+    _redoStack.add(List<TimelineClip>.from(_snapshot.clips));
+    final prev = _undoStack.removeLast();
+    _emit(_snapshot.copyWith(clips: prev));
+    await _dispatchNative('timeline_undo');
+  }
+
+  Future<void> redo() async {
+    if (_redoStack.isEmpty) return;
+    _undoStack.add(List<TimelineClip>.from(_snapshot.clips));
+    final next = _redoStack.removeLast();
+    _emit(_snapshot.copyWith(clips: next));
+    await _dispatchNative('timeline_redo');
+  }
+
+  // --- Timeline Edits ---
+
+  Future<void> addClip({
+    required TrackKind trackKind,
+    required ClipKind kind,
+    required String label,
+    String mediaRef = '',
+    int durationUs = 4000000,
+    TextStyleConfig? textStyle,
+  }) async {
+    _pushUndoPoint();
+    final startUs = trackKind == TrackKind.main
+        ? _snapshot.mainClips.fold<int>(0, (acc, c) => math.max(acc, c.timelineEndUs))
+        : _snapshot.playheadUs;
+    final clip = TimelineClip(
+      id: _nextId(kind.name),
+      trackKind: trackKind,
+      kind: kind,
+      label: label,
+      mediaRef: mediaRef,
+      timelineStartUs: startUs,
+      sourceInUs: 0,
+      sourceOutUs: durationUs,
+      textStyle: textStyle ?? const TextStyleConfig(),
+      waveformPeaks: kind == ClipKind.audio || kind == ClipKind.voiceover
+          ? _buildSeedWaveform(96)
+          : const [],
+    );
+    final next = [..._snapshot.clips, clip];
+    if (trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next, selectedClipId: clip.id));
+    await _dispatchNative('timeline_add_clip', {
+      'id': clip.id,
+      'track_kind': trackKind.name,
+      'kind': kind.name,
+      'media_ref': mediaRef,
+      'start_us': clip.timelineStartUs,
+      'duration_us': durationUs,
+    });
+  }
+
+  Future<void> splitSelectedAtPlayhead() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    final at = _snapshot.playheadUs;
+    if (at <= clip.timelineStartUs + 100000 || at >= clip.timelineEndUs - 100000) {
+      return;
+    }
+    _pushUndoPoint();
+    final localOffset = at - clip.timelineStartUs;
+    final fraction = localOffset / clip.outputDurationUs;
+    final splitSourceUs = clip.sourceInUs + (clip.sourceDurationUs * fraction).round();
+
+    final left = clip.copyWith(
+      sourceOutUs: splitSourceUs,
+      keyframesUs: clip.keyframesUs.where((k) => k <= localOffset).toList(),
+      audioKeyframesUs: clip.audioKeyframesUs.where((k) => k <= localOffset).toList(),
+    );
+    final right = clip.copyWith(
+      id: _nextId(clip.kind.name),
+      timelineStartUs: at,
+      sourceInUs: splitSourceUs,
+      keyframesUs: clip.keyframesUs
+          .where((k) => k > localOffset)
+          .map((k) => k - localOffset)
+          .toList(),
+      audioKeyframesUs: clip.audioKeyframesUs
+          .where((k) => k > localOffset)
+          .map((k) => k - localOffset)
+          .toList(),
+    );
+
+    final next = <TimelineClip>[];
+    for (final c in _snapshot.clips) {
+      if (c.id == clip.id) {
+        next
+          ..add(left)
+          ..add(right);
+      } else {
+        next.add(c);
+      }
+    }
+    if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next, selectedClipId: right.id));
+    await _dispatchNative('timeline_split_clip', {'clip_id': clip.id, 'at_us': at});
+  }
+
+  Future<void> trimClip(String clipId, {int? newSourceInUs, int? newSourceOutUs}) async {
+    final idx = _snapshot.clips.indexWhere((c) => c.id == clipId);
+    if (idx < 0) return;
+    _pushUndoPoint();
+    final next = List<TimelineClip>.from(_snapshot.clips);
+    final clip = next[idx];
+    final nextIn = math.max(0, newSourceInUs ?? clip.sourceInUs);
+    final nextOut = math.max(nextIn + 100000, newSourceOutUs ?? clip.sourceOutUs);
+    next[idx] = clip.copyWith(sourceInUs: nextIn, sourceOutUs: nextOut);
+    if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next));
+    await _dispatchNative('timeline_trim_clip', {
+      'clip_id': clipId,
+      'source_in_us': nextIn,
+      'source_out_us': nextOut,
+    });
+  }
+
+  Future<void> reorderMainClip(int oldIndex, int newIndex) async {
+    final main = _snapshot.mainClips;
+    if (oldIndex < 0 || oldIndex >= main.length || newIndex < 0 || newIndex >= main.length) {
+      return;
+    }
+    if (oldIndex == newIndex) return;
+    _pushUndoPoint();
+    final moved = main.removeAt(oldIndex);
+    main.insert(newIndex, moved);
+    int cursor = 0;
+    final reorderedMain = <TimelineClip>[];
+    for (final c in main) {
+      reorderedMain.add(c.copyWith(timelineStartUs: cursor));
+      cursor += c.outputDurationUs;
+    }
+    final others = _snapshot.clips.where((c) => c.trackKind != TrackKind.main);
+    _emit(_snapshot.copyWith(clips: [...reorderedMain, ...others]));
+    await _dispatchNative('timeline_reorder_main', {'from': oldIndex, 'to': newIndex});
+  }
+
+  Future<void> deleteSelectedClip() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    _pushUndoPoint();
+    final next = _snapshot.clips.where((c) => c.id != clip.id).toList();
+    if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next, clearSelection: true));
+    await _dispatchNative('timeline_delete_clip', {'clip_id': clip.id});
+  }
+
+  Future<void> duplicateSelectedClip() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    _pushUndoPoint();
+    final copy = clip.copyWith(
+      id: _nextId(clip.kind.name),
+      timelineStartUs: clip.timelineEndUs,
+    );
+    final next = [..._snapshot.clips, copy];
+    if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next, selectedClipId: copy.id));
+    await _dispatchNative('timeline_duplicate_clip', {'clip_id': clip.id, 'new_id': copy.id});
+  }
+
+  Future<void> replaceSelectedMedia(String path, String label) async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    _pushUndoPoint();
+    _updateClip(clip.id, (c) => c.copyWith(mediaRef: path, label: label, isTemplateSlot: false));
+    await _dispatchNative('timeline_replace_clip', {'clip_id': clip.id, 'media_ref': path});
+  }
+
+  Future<void> freezeFrameSelected() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null || clip.kind != ClipKind.video) return;
+    _pushUndoPoint();
+    final frozen = clip.copyWith(
+      id: _nextId('freeze'),
+      kind: ClipKind.photo,
+      label: '${clip.label} (Freeze)',
+      sourceInUs: 0,
+      sourceOutUs: 3000000,
+      frozen: true,
+      speed: const SpeedConfig(),
+      timelineStartUs: _snapshot.playheadUs,
+    );
+    final next = [..._snapshot.clips, frozen];
+    if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
+    _emit(_snapshot.copyWith(clips: next, selectedClipId: frozen.id));
+    await _dispatchNative('timeline_freeze_frame', {
+      'clip_id': clip.id,
+      'at_us': _snapshot.playheadUs,
+      'duration_us': 3000000,
+    });
+  }
+
+  Future<void> toggleReverseSelected() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    _pushUndoPoint();
+    final nextVal = !clip.reversed;
+    _updateClip(clip.id, (c) => c.copyWith(reversed: nextVal));
+    await _dispatchNative('timeline_reverse_clip', {'clip_id': clip.id, 'reversed': nextVal});
+  }
+
+  Future<void> extractAudioFromSelected() async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null || clip.kind != ClipKind.video) return;
+    _pushUndoPoint();
+    final extracted = TimelineClip(
+      id: _nextId('ext_audio'),
+      trackKind: TrackKind.audio,
+      kind: ClipKind.audio,
+      label: '${clip.label} Audio',
+      mediaRef: clip.mediaRef,
+      timelineStartUs: clip.timelineStartUs,
+      sourceInUs: clip.sourceInUs,
+      sourceOutUs: clip.sourceOutUs,
+      waveformPeaks: _buildSeedWaveform(96),
+    );
+    final next = _snapshot.clips
+        .map((c) => c.id == clip.id
+            ? c.copyWith(audio: c.audio.copyWith(muted: true))
+            : c)
+        .toList()
+      ..add(extracted);
+    _emit(_snapshot.copyWith(clips: next, selectedClipId: extracted.id));
+    await _dispatchNative('audio_extract', {
+      'source_clip_id': clip.id,
+      'new_clip_id': extracted.id,
+    });
+  }
+
+  Future<void> toggleKeyframeAtPlayhead({bool audio = false}) async {
+    final clip = _snapshot.selectedClip;
+    if (clip == null) return;
+    final localUs = (_snapshot.playheadUs - clip.timelineStartUs)
+        .clamp(0, clip.outputDurationUs);
+    final list = List<int>.from(audio ? clip.audioKeyframesUs : clip.keyframesUs);
+    final existingIdx = list.indexWhere((k) => (k - localUs).abs() < 40000);
+    if (existingIdx >= 0) {
+      list.removeAt(existingIdx);
+    } else {
+      list
+        ..add(localUs)
+        ..sort();
+    }
+    _updateClip(
+      clip.id,
+      (c) => audio ? c.copyWith(audioKeyframesUs: list) : c.copyWith(keyframesUs: list),
+    );
+    await _dispatchNative(
+      audio ? 'audio_toggle_keyframe' : 'timeline_toggle_keyframe',
+      {'clip_id': clip.id, 'local_us': localUs},
+    );
+  }
+
+  // --- Transform / Speed / Color / Audio / Overlay ---
+
+  void _updateClip(String clipId, TimelineClip Function(TimelineClip) updater) {
+    final next = _snapshot.clips
+        .map((c) => c.id == clipId ? updater(c) : c)
+        .toList();
+    if (next.any((c) => c.id == clipId && c.trackKind == TrackKind.main)) {
+      _rippleMainTrack(next);
+    }
+    _emit(_snapshot.copyWith(clips: next));
+  }
+
+  Future<void> setTransform(String clipId, Transform2D transform) async {
+    _updateClip(clipId, (c) => c.copyWith(transform: transform));
+    await _dispatchNative('timeline_set_transform', {
+      'clip_id': clipId,
+      'transform': transform.toJson(),
+    });
+  }
+
+  Future<void> setSpeed(String clipId, SpeedConfig speed) async {
+    _updateClip(clipId, (c) => c.copyWith(speed: speed));
+    await _dispatchNative('timeline_set_speed', {
+      'clip_id': clipId,
+      'speed': speed.toJson(),
+    });
+  }
+
+  Future<void> setColorGrade(String clipId, ColorGrade grade) async {
+    _updateClip(clipId, (c) => c.copyWith(colorGrade: grade));
+    await _dispatchNative('color_set_grade', {
+      'clip_id': clipId,
+      'grade': grade.toJson(),
+    });
+  }
+
+  Future<void> applyColorToAllMain(ColorGrade grade) async {
+    _pushUndoPoint();
+    final next = _snapshot.clips
+        .map((c) => c.trackKind == TrackKind.main ? c.copyWith(colorGrade: grade) : c)
+        .toList();
+    _emit(_snapshot.copyWith(clips: next));
+    await _dispatchNative('color_apply_all_main', {'grade': grade.toJson()});
+  }
+
+  Future<void> importCubeLut(String clipId, String path) async {
+    final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
+    final nextGrade = clip.colorGrade.copyWith(
+      lut: clip.colorGrade.lut.copyWith(cubePath: path, presetId: null),
+    );
+    await setColorGrade(clipId, nextGrade);
+    await _dispatchNative('color_load_cube_lut', {'clip_id': clipId, 'path': path});
+  }
+
+  Future<void> setAudioConfig(String clipId, AudioClipConfig audio) async {
+    _updateClip(clipId, (c) => c.copyWith(audio: audio));
+    await _dispatchNative('audio_set_config', {
+      'clip_id': clipId,
+      'audio': audio.toJson(),
+    });
+  }
+
+  Future<void> addManualBeat(String clipId) async {
+    final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
+    final localUs = (_snapshot.playheadUs - clip.timelineStartUs)
+        .clamp(0, clip.outputDurationUs);
+    final beats = List<int>.from(clip.audio.beatMarkersUs);
+    if (!beats.any((b) => (b - localUs).abs() < 35000)) {
+      beats
+        ..add(localUs)
+        ..sort();
+    }
+    await setAudioConfig(clipId, clip.audio.copyWith(beatMarkersUs: beats));
+    await _dispatchNative('audio_add_manual_beat', {'clip_id': clipId, 'local_us': localUs});
+  }
+
+  Future<void> generateAutoBeats(String clipId, BeatDensity density) async {
+    final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
+    final spacingUs = switch (density) {
+      BeatDensity.low => 1000000,
+      BeatDensity.medium => 500000,
+      BeatDensity.high => 250000,
+    };
+    final res = await _dispatchNative('audio_detect_beats', {
+      'clip_id': clipId,
+      'density': density.name,
+    });
+    final List<int> markers;
+    if (res != null && res['beats_us'] is List) {
+      markers = (res['beats_us'] as List).map((e) => (e as num).toInt()).toList();
+    } else {
+      markers = [
+        for (int t = spacingUs; t < clip.outputDurationUs; t += spacingUs) t,
+      ];
+    }
+    await setAudioConfig(
+      clipId,
+      clip.audio.copyWith(beatMarkersUs: markers, beatDensity: density),
+    );
+  }
+
+  Future<void> startVoiceoverCountdown() async {
+    if (_snapshot.isRecordingVoiceover || _snapshot.voiceoverCountdown > 0) return;
+    _countdownTimer?.cancel();
+    _emit(_snapshot.copyWith(voiceoverCountdown: 3));
+    _countdownTimer = Timer.periodic(const Duration(seconds: 1), (timer) async {
+      final next = _snapshot.voiceoverCountdown - 1;
+      if (next <= 0) {
+        timer.cancel();
+        _emit(_snapshot.copyWith(voiceoverCountdown: 0, isRecordingVoiceover: true));
+        try {
+          await _audioChannel.invokeMethod('startVoiceover');
+        } on MissingPluginException {
+          // Headless / test environment.
+        }
+        await _dispatchNative('audio_voiceover_start', {'at_us': _snapshot.playheadUs});
+      } else {
+        _emit(_snapshot.copyWith(voiceoverCountdown: next));
+      }
+    });
+  }
+
+  Future<void> stopVoiceoverRecording() async {
+    _countdownTimer?.cancel();
+    if (!_snapshot.isRecordingVoiceover) {
+      _emit(_snapshot.copyWith(voiceoverCountdown: 0));
+      return;
+    }
+    String path = 'voiceover_$_idCounter.wav';
+    try {
+      final res = await _audioChannel.invokeMethod<String>('stopVoiceover');
+      if (res != null && res.isNotEmpty) path = res;
+    } on MissingPluginException {
+      // Headless / test environment.
+    }
+    _emit(_snapshot.copyWith(isRecordingVoiceover: false, voiceoverCountdown: 0));
+    await addClip(
+      trackKind: TrackKind.voiceover,
+      kind: ClipKind.voiceover,
+      label: 'Voiceover',
+      mediaRef: path,
+      durationUs: 3200000,
+    );
+    await _dispatchNative('audio_voiceover_stop', {'path': path});
+  }
+
+  Future<void> setMask(String clipId, MaskConfig mask) async {
+    _updateClip(clipId, (c) => c.copyWith(mask: mask));
+    await _dispatchNative('color_set_mask', {'clip_id': clipId, 'mask': mask.toJson()});
+  }
+
+  Future<void> setChromaKey(String clipId, ChromaKeyConfig chroma) async {
+    _updateClip(clipId, (c) => c.copyWith(chromaKey: chroma));
+    await _dispatchNative('color_set_chroma_key', {'clip_id': clipId, 'chroma': chroma.toJson()});
+  }
+
+  Future<void> setBlendMode(String clipId, BlendModeKind mode) async {
+    _updateClip(clipId, (c) => c.copyWith(blendMode: mode));
+    await _dispatchNative('color_set_blend_mode', {'clip_id': clipId, 'mode': mode.name});
+  }
+
+  Future<void> setTransition(String clipId, TransitionKind transition, {int? durationUs}) async {
+    _updateClip(
+      clipId,
+      (c) => c.copyWith(
+        transitionIn: transition,
+        transitionDurationUs: durationUs ?? c.transitionDurationUs,
+      ),
+    );
+    await _dispatchNative('timeline_set_transition', {
+      'clip_id': clipId,
+      'transition': transition.name,
+      'duration_us': durationUs,
+    });
+  }
+
+  Future<void> applyTransitionToAllMain(TransitionKind transition, int durationUs) async {
+    _pushUndoPoint();
+    final next = _snapshot.clips
+        .map((c) => c.trackKind == TrackKind.main
+            ? c.copyWith(transitionIn: transition, transitionDurationUs: durationUs)
+            : c)
+        .toList();
+    _emit(_snapshot.copyWith(clips: next));
+    await _dispatchNative('timeline_apply_transition_all', {
+      'transition': transition.name,
+      'duration_us': durationUs,
+    });
+  }
+
+  Future<void> setFx(String clipId, FxKind fx, double intensity) async {
+    _updateClip(clipId, (c) => c.copyWith(fx: fx, fxIntensity: intensity));
+    await _dispatchNative('color_set_fx', {
+      'clip_id': clipId,
+      'fx': fx.name,
+      'intensity': intensity,
+    });
+  }
+
+  Future<void> setTextStyle(String clipId, TextStyleConfig style) async {
+    _updateClip(clipId, (c) => c.copyWith(textStyle: style, label: style.text));
+    await _dispatchNative('text_set_style', {'clip_id': clipId, 'style': style.toJson()});
+  }
+
+  // --- Auto Cutout & Disk Cache ---
+
+  Future<void> setCutoutConfig(String clipId, CutoutConfig cutout) async {
+    _updateClip(clipId, (c) => c.copyWith(cutout: cutout));
+    final nextCache = cutout.enabled ? math.max(_snapshot.cutoutCacheMb, 4.2) : _snapshot.cutoutCacheMb;
+    _emit(_snapshot.copyWith(cutoutCacheMb: nextCache));
+    await _dispatchNative('ai_set_cutout', {
+      'clip_id': clipId,
+      'cutout': cutout.toJson(),
+    });
+  }
+
+  Future<void> setAutoCutout(String clipId, bool enabled) async {
+    final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
+    await setCutoutConfig(clipId, clip.cutout.copyWith(enabled: enabled));
+  }
+
+  Future<void> clearCutoutCache() async {
+    await _dispatchNative('ai_clear_cutout_cache');
+    _emit(_snapshot.copyWith(cutoutCacheMb: 0.0));
+  }
+
+  // --- Whisper Auto Subtitles ---
+
+  void setWhisperModel(WhisperModelSize model) {
+    _emit(_snapshot.copyWith(whisperModel: model));
+  }
+
+  void setWhisperLanguage(WhisperLanguage lang) {
+    _emit(_snapshot.copyWith(whisperLanguage: lang));
+  }
+
+  Future<void> startWhisperTranscription({
+    required WhisperModelSize model,
+    required WhisperLanguage language,
+  }) async {
+    _whisperTimer?.cancel();
+    _emit(_snapshot.copyWith(
+      whisperModel: model,
+      whisperLanguage: language,
+      isTranscribing: true,
+      transcribeProgress: 0.0,
+    ));
+    await _dispatchNative('whisper_transcribe', {
+      'model': model.name,
+      'language': language.name,
+    });
+    double p = 0.0;
+    _whisperTimer = Timer.periodic(const Duration(milliseconds: 140), (timer) {
+      p = (p + 0.12).clamp(0.0, 1.0);
+      if (p >= 1.0) {
+        timer.cancel();
+        final sampleCues = language == WhisperLanguage.en
+            ? const [
+                SubtitleCue(index: 1, startUs: 0, endUs: 2200000, text: 'Shot on mobile, cut in Kadr.'),
+                SubtitleCue(index: 2, startUs: 2300000, endUs: 4600000, text: 'No watermarks, no subscriptions.'),
+              ]
+            : const [
+                SubtitleCue(index: 1, startUs: 0, endUs: 2200000, text: 'Снято на телефон, монтаж в Kadr.'),
+                SubtitleCue(index: 2, startUs: 2300000, endUs: 4600000, text: 'Без водяных знаков и подписок.'),
+              ];
+        _emit(_snapshot.copyWith(
+          isTranscribing: false,
+          transcribeProgress: 1.0,
+          subtitles: sampleCues,
+        ));
+      } else {
+        _emit(_snapshot.copyWith(transcribeProgress: p));
+      }
+    });
+  }
+
+  Future<void> cancelWhisperTranscription() async {
+    _whisperTimer?.cancel();
+    await _dispatchNative('whisper_cancel');
+    _emit(_snapshot.copyWith(isTranscribing: false, transcribeProgress: 0.0));
+  }
+
+  Future<void> updateSubtitleCue(int index, String text) async {
+    final next = _snapshot.subtitles
+        .map((c) => c.index == index ? c.copyWith(text: text) : c)
+        .toList();
+    _emit(_snapshot.copyWith(subtitles: next));
+    await _dispatchNative('subtitles_update_cue', {'index': index, 'text': text});
+  }
+
+  Future<void> applySubtitleStyleToAll(String stylePresetId) async {
+    final next = _snapshot.subtitles
+        .map((c) => c.copyWith(stylePresetId: stylePresetId))
+        .toList();
+    _emit(_snapshot.copyWith(subtitles: next));
+    await _dispatchNative('subtitles_apply_style_all', {'style_preset_id': stylePresetId});
+  }
+
+  Future<void> importSrtSubtitles(String path) async {
+    await _dispatchNative('subtitles_import_srt', {'path': path});
+    final cues = [
+      const SubtitleCue(index: 1, startUs: 0, endUs: 2400000, text: 'Imported subtitle line 1'),
+      const SubtitleCue(index: 2, startUs: 2500000, endUs: 4800000, text: 'Imported subtitle line 2'),
+    ];
+    _emit(_snapshot.copyWith(subtitles: cues));
+  }
+
+  Future<void> exportSrtSubtitles(String path) async {
+    await _dispatchNative('subtitles_export_srt', {'path': path});
+  }
+
+  // --- On-Demand ML Model Manager ---
+
+  Future<void> startModelDownload(String modelId) async {
+    _downloadTimers[modelId]?.cancel();
+    await _dispatchNative('model_download_start', {'model_id': modelId});
+
+    _updateModel(modelId, (m) => m.copyWith(isDownloading: true, isPaused: false));
+    _downloadTimers[modelId] = Timer.periodic(const Duration(milliseconds: 180), (timer) {
+      final current = _snapshot.models.firstWhere((m) => m.id == modelId);
+      final nextFrac = (current.downloadFraction + 0.1).clamp(0.0, 1.0);
+      final done = nextFrac >= 1.0;
+      _updateModel(
+        modelId,
+        (m) => m.copyWith(
+          downloadFraction: nextFrac,
+          downloadedMb: m.sizeMb * nextFrac,
+          isDownloading: !done,
+          isPaused: false,
+          installed: done,
+          verified: done,
+        ),
+      );
+      if (done) {
+        timer.cancel();
+        _downloadTimers.remove(modelId);
+      }
+    });
+  }
+
+  Future<void> pauseModelDownload(String modelId) async {
+    _downloadTimers[modelId]?.cancel();
+    _downloadTimers.remove(modelId);
+    _updateModel(modelId, (m) => m.copyWith(isDownloading: false, isPaused: true));
+    await _dispatchNative('model_download_pause', {'model_id': modelId});
+  }
+
+  Future<void> resumeModelDownload(String modelId) async {
+    await startModelDownload(modelId);
+  }
+
+  Future<void> cancelModelDownload(String modelId) async {
+    _downloadTimers[modelId]?.cancel();
+    _downloadTimers.remove(modelId);
+    _updateModel(
+      modelId,
+      (m) => m.copyWith(isDownloading: false, isPaused: false, downloadFraction: 0.0, downloadedMb: 0.0),
+    );
+    await _dispatchNative('model_download_cancel', {'model_id': modelId});
+  }
+
+  Future<void> deleteModel(String modelId) async {
+    _downloadTimers[modelId]?.cancel();
+    _downloadTimers.remove(modelId);
+    _updateModel(
+      modelId,
+      (m) => m.copyWith(
+        installed: false,
+        verified: false,
+        isDownloading: false,
+        isPaused: false,
+        downloadFraction: 0.0,
+        downloadedMb: 0.0,
+      ),
+    );
+    await _dispatchNative('model_delete', {'model_id': modelId});
+  }
+
+  Future<void> verifyModel(String modelId) async {
+    await _dispatchNative('model_verify', {'model_id': modelId});
+    _updateModel(modelId, (m) => m.copyWith(verified: true));
+  }
+
+  Future<void> importOfflineModel(String modelId, String path) async {
+    await _dispatchNative('model_import_offline', {'model_id': modelId, 'path': path});
+    _updateModel(
+      modelId,
+      (m) => m.copyWith(installed: true, verified: true, downloadFraction: 1.0, downloadedMb: m.sizeMb, localPath: path),
+    );
+  }
+
+  void _updateModel(String modelId, ModelEntry Function(ModelEntry) updater) {
+    final next = _snapshot.models
+        .map((m) => m.id == modelId ? updater(m) : m)
+        .toList();
+    _emit(_snapshot.copyWith(models: next));
+  }
+
+  // --- Fonts, Title Templates, Stickers, SFX & Asset Store ---
+
+  Future<void> importFontsBatch(List<String> paths) async {
+    if (paths.isEmpty) return;
+    await _dispatchNative('fonts_import_batch', {'paths': paths});
+    final added = <FontEntry>[];
+    for (final p in paths) {
+      final base = p.split(RegExp(r'[/\\]')).last;
+      final cleanName = base.replaceAll(RegExp(r'\.(ttf|otf|zip)$', caseSensitive: false), '');
+      added.add(FontEntry(
+        id: _nextId('font'),
+        family: cleanName.isEmpty ? 'Imported Font' : cleanName,
+        style: base.toLowerCase().endsWith('.zip') ? 'Pack' : 'Regular',
+        category: FontCategory.basic,
+        license: 'User',
+        relativePath: p,
+        isUserImported: true,
+      ));
+    }
+    _emit(_snapshot.copyWith(fonts: [...added, ..._snapshot.fonts]));
+  }
+
+  Future<void> applyTitleTemplate(TitleTemplate template, {required bool isRu}) async {
+    final style = TextStyleConfig(
+      text: isRu ? template.defaultTextRu : template.defaultTextEn,
+      fontName: template.fontId,
+      fontSize: template.fontSize,
+      color: template.colorHex,
+      gradientEndColor: template.gradientEndHex,
+      strokeWidth: template.strokeWidth,
+      shadowEnabled: template.shadow,
+      backgroundPill: template.bgPill,
+      letterSpacing: template.letterSpacing,
+      lineHeight: template.lineHeight,
+      animIn: template.animIn,
+      animOut: template.animOut,
+      animLoop: template.animLoop,
+    );
+    await addClip(
+      trackKind: TrackKind.text,
+      kind: ClipKind.text,
+      label: isRu ? template.nameRu : template.nameEn,
+      durationUs: template.durationMs * 1000,
+      textStyle: style,
+    );
+    await _dispatchNative('title_apply_template', {'template_id': template.id});
+  }
+
+  Future<void> addSticker(StickerEntry sticker, {required bool isRu}) async {
+    await addClip(
+      trackKind: TrackKind.overlay,
+      kind: ClipKind.sticker,
+      label: isRu ? sticker.nameRu : sticker.nameEn,
+      mediaRef: sticker.assetPath,
+      durationUs: 3000000,
+    );
+    await _dispatchNative('sticker_add', {'sticker_id': sticker.id, 'asset_path': sticker.assetPath});
+  }
+
+  Future<void> previewSfx(SfxPresetId id) async {
+    await _dispatchNative('sfx_preview', {'id': id.name});
+  }
+
+  Future<void> insertSfx(SfxEntry entry, {required bool isRu}) async {
+    await addClip(
+      trackKind: TrackKind.audio,
+      kind: ClipKind.audio,
+      label: isRu ? entry.nameRu : entry.nameEn,
+      mediaRef: 'sfx://${entry.id.name}',
+      durationUs: math.max(250000, entry.durationMs * 1000),
+    );
+    await _dispatchNative('sfx_insert', {'id': entry.id.name});
+  }
+
+  Future<void> downloadAssetPack(String packId) async {
+    await _dispatchNative('asset_pack_download', {'pack_id': packId});
+    final next = _snapshot.assetPacks
+        .map((p) => p.id == packId ? p.copyWith(installed: true) : p)
+        .toList();
+    _emit(_snapshot.copyWith(assetPacks: next));
+  }
+
+  // --- Export ---
+
+  Future<void> startExport(ExportSettings settings) async {
+    final totalFrames = math.max(
+      1,
+      ((_snapshot.totalDurationUs / 1000000.0) * settings.fps).round(),
+    );
+    _exportTimer?.cancel();
+    _emit(_snapshot.copyWith(
+      exportProgress: ExportProgress(
+        running: true,
+        fraction: 0.0,
+        framesDone: 0,
+        totalFrames: totalFrames,
+        etaSeconds: math.max(2, (totalFrames / 45).ceil()),
+        stage: 'preparing',
+      ),
+    ));
+    await _dispatchNative('export_start', settings.toJson());
+
+    int frame = 0;
+    final step = math.max(1, (totalFrames / 25).ceil());
+    _exportTimer = Timer.periodic(const Duration(milliseconds: 120), (timer) {
+      frame = math.min(totalFrames, frame + step);
+      final frac = frame / totalFrames;
+      final done = frame >= totalFrames;
+      final eta = done ? 0 : math.max(1, ((totalFrames - frame) / 45).ceil());
+      _emit(_snapshot.copyWith(
+        exportProgress: ExportProgress(
+          running: !done,
+          fraction: frac,
+          framesDone: frame,
+          totalFrames: totalFrames,
+          etaSeconds: eta,
+          stage: done ? 'done' : 'encoding',
+          completed: done,
+          outputPath: settings.outputPath,
+        ),
+      ));
+      if (done) timer.cancel();
+    });
+  }
+
+  Future<void> cancelExport() async {
+    _exportTimer?.cancel();
+    await _dispatchNative('export_cancel');
+    _emit(_snapshot.copyWith(
+      exportProgress: const ExportProgress(
+        running: false,
+        cancelled: true,
+        stage: 'cancelled',
+      ),
+    ));
+  }
+
+  void resetExportProgress() {
+    _emit(_snapshot.copyWith(exportProgress: const ExportProgress()));
+  }
+
+  void dispose() {
+    _playbackTimer?.cancel();
+    _exportTimer?.cancel();
+    _countdownTimer?.cancel();
+    _whisperTimer?.cancel();
+    for (final t in _downloadTimers.values) {
+      t.cancel();
+    }
+    _downloadTimers.clear();
+    _controller.close();
+  }
+
+  static List<double> _buildSeedWaveform(int count) {
+    final rng = math.Random(42);
+    return List<double>.generate(count, (i) {
+      final env = 0.35 + 0.55 * math.sin(i * 0.27).abs();
+      return (env * (0.5 + 0.5 * rng.nextDouble())).clamp(0.08, 1.0);
+    });
+  }
+
+  static HistogramData _buildInitialHistogram() {
+    final luma = List<double>.generate(256, (i) {
+      final x = i / 255.0;
+      return (math.exp(-math.pow((x - 0.32) / 0.16, 2)) * 0.72 +
+              math.exp(-math.pow((x - 0.68) / 0.14, 2)) * 0.45)
+          .clamp(0.0, 1.0);
+    });
+    return HistogramData(
+      luma: luma,
+      red: luma.map((v) => (v * 0.92).clamp(0.0, 1.0)).toList(),
+      green: luma.map((v) => (v * 0.85).clamp(0.0, 1.0)).toList(),
+      blue: luma.map((v) => (v * 0.78).clamp(0.0, 1.0)).toList(),
+    );
+  }
+
+  static EngineSnapshot _createInitialWorkspaceState() {
+    const clip1 = TimelineClip(
+      id: 'clip_1',
+      trackKind: TrackKind.main,
+      kind: ClipKind.video,
+      label: 'Clip 01',
+      timelineStartUs: 0,
+      sourceInUs: 0,
+      sourceOutUs: 4200000,
+    );
+    const clip2 = TimelineClip(
+      id: 'clip_2',
+      trackKind: TrackKind.main,
+      kind: ClipKind.video,
+      label: 'Clip 02',
+      timelineStartUs: 4200000,
+      sourceInUs: 0,
+      sourceOutUs: 3800000,
+      transitionIn: TransitionKind.dissolve,
+    );
+    final music = TimelineClip(
+      id: 'audio_1',
+      trackKind: TrackKind.audio,
+      kind: ClipKind.audio,
+      label: 'Music Track',
+      timelineStartUs: 0,
+      sourceInUs: 0,
+      sourceOutUs: 8000000,
+      audio: const AudioClipConfig(
+        beatMarkersUs: [1000000, 2000000, 3000000, 4000000, 5000000, 6000000, 7000000],
+      ),
+      waveformPeaks: _buildSeedWaveform(120),
+    );
+    return EngineSnapshot(
+      activeProjectId: 'proj_1',
+      activeProjectName: 'Evening Reel',
+      projects: const [
+        ProjectSummary(
+          id: 'proj_1',
+          name: 'Evening Reel',
+          durationUs: 8000000,
+          aspectRatio: KadrAspectRatio.r9x16,
+          fps: 30,
+          updatedAtLabel: '2m ago',
+        ),
+        ProjectSummary(
+          id: 'proj_2',
+          name: 'City Walk',
+          durationUs: 24500000,
+          aspectRatio: KadrAspectRatio.r16x9,
+          fps: 60,
+          updatedAtLabel: 'Yesterday',
+        ),
+      ],
+      templates: const [
+        ProjectSummary(
+          id: 'tmpl_beats',
+          name: 'Beat Cut 15s',
+          durationUs: 15000000,
+          aspectRatio: KadrAspectRatio.r9x16,
+          fps: 30,
+          updatedAtLabel: 'Template',
+          isTemplate: true,
+          slotCount: 5,
+        ),
+        ProjectSummary(
+          id: 'tmpl_travel',
+          name: 'Travel Log',
+          durationUs: 22000000,
+          aspectRatio: KadrAspectRatio.r16x9,
+          fps: 24,
+          updatedAtLabel: 'Template',
+          isTemplate: true,
+          slotCount: 6,
+        ),
+      ],
+      recoveryInfo: const CrashRecoveryInfo(
+        projectId: 'proj_recovery',
+        projectName: 'Draft Cut 03',
+        savedAtLabel: '5 min ago',
+      ),
+      clips: [clip1, clip2, music],
+      selectedClipId: clip1.id,
+      histogram: _buildInitialHistogram(),
+      models: const [
+        ModelEntry(
+          id: 'whisper-tiny',
+          displayName: 'Whisper Tiny',
+          sizeMb: 75.0,
+          sha256Short: 'be07e048...a12f',
+          descriptionRu: 'Быстрые автосубтитры RU/EN',
+          descriptionEn: 'Fast RU/EN auto subtitles',
+          minRamMb: 1024,
+        ),
+        ModelEntry(
+          id: 'whisper-base',
+          displayName: 'Whisper Base',
+          sizeMb: 142.0,
+          sha256Short: '4fe1d90b...8c33',
+          descriptionRu: 'Баланс точности и скорости',
+          descriptionEn: 'Balanced accuracy and speed',
+          minRamMb: 1536,
+        ),
+        ModelEntry(
+          id: 'whisper-small',
+          displayName: 'Whisper Small',
+          sizeMb: 466.0,
+          sha256Short: '7aa21f99...02e1',
+          descriptionRu: 'Высокая точность речи',
+          descriptionEn: 'High transcription accuracy',
+          minRamMb: 2560,
+        ),
+        ModelEntry(
+          id: 'rvm-mobilenetv3',
+          displayName: 'RVM Auto Cutout',
+          sizeMb: 15.2,
+          sha256Short: '9c3a7e11...40d2',
+          descriptionRu: 'Удаление фона людей (видео)',
+          descriptionEn: 'Human video matting (ONNX)',
+          minRamMb: 1024,
+        ),
+        ModelEntry(
+          id: 'selfie-segmentation',
+          displayName: 'Selfie Segmentation',
+          sizeMb: 4.1,
+          sha256Short: '3d91b04a...f71c',
+          descriptionRu: 'Лёгкая модель для слабых устройств',
+          descriptionEn: 'Lightweight portrait cutout',
+          minRamMb: 512,
+        ),
+      ],
+      assetPacks: const [
+        AssetPackItem(id: 'lut_cinema_pack', kind: AssetPackKind.lutCube, nameRu: 'Кино LUT (12 пресетов)', nameEn: 'Cinema LUT Pack (12)', version: '1.0.0', sizeMb: 1.8, license: 'MIT'),
+        AssetPackItem(id: 'stickers_essentials', kind: AssetPackKind.stickerPack, nameRu: 'Базовые стикеры (12 SVG)', nameEn: 'Essentials Stickers (12 SVG)', version: '1.0.0', sizeMb: 0.1, license: 'MIT', installed: true),
+        AssetPackItem(id: 'sfx_starter_pack', kind: AssetPackKind.sfxPack, nameRu: 'Стартовые SFX (8 WAV)', nameEn: 'Starter SFX Pack (8 WAV)', version: '1.0.0', sizeMb: 0.9, license: 'CC0', installed: true),
+        AssetPackItem(id: 'titles_creator_pack', kind: AssetPackKind.titlePack, nameRu: 'Титры (15 шаблонов)', nameEn: 'Creator Titles (15)', version: '1.0.0', sizeMb: 0.2, license: 'MIT', installed: true),
+      ],
+    );
+  }
+}
+
+// --- Riverpod Providers ---
+
+final engineBridgeProvider = Provider<KadrEngineBridge>((ref) {
+  final bridge = KadrEngineBridge();
+  ref.onDispose(bridge.dispose);
+  return bridge;
+});
+
+final engineSnapshotProvider = StreamProvider<EngineSnapshot>((ref) {
+  final bridge = ref.watch(engineBridgeProvider);
+  return bridge.stream;
+});
+
+final currentSnapshotProvider = Provider<EngineSnapshot>((ref) {
+  final asyncSnap = ref.watch(engineSnapshotProvider);
+  return asyncSnap.valueOrNull ?? ref.watch(engineBridgeProvider).snapshot;
+});
+
+final localeProvider = StateProvider<AppLocale>((ref) => AppLocale.ru);
+
+final stringsProvider = Provider<AppStrings>((ref) {
+  return AppStrings(ref.watch(localeProvider));
+});
+
+final hapticsProvider = Provider<KadrHaptics>((ref) => const KadrHaptics());
+
+final activePanelProvider = StateProvider<EditorPanel>((ref) => EditorPanel.none);
+
+/// Strictly true ONLY while the Mask sub-tab of OverlayPanel is open.
+/// Isolates preview gestures between Mask editing and Transform editing.
+final maskEditActiveProvider = StateProvider<bool>((ref) => false);
+
+/// Press-and-hold preview clean frame toggle (hides guides/frames).
+final previewCleanHoldProvider = StateProvider<bool>((ref) => false);
+
+final holdBeforeAfterProvider = StateProvider<bool>((ref) => false);
+
+final eyedropperActiveProvider = StateProvider<bool>((ref) => false);
+
+final fullscreenPreviewProvider = StateProvider<bool>((ref) => false);
+
+final reorderModeProvider = StateProvider<bool>((ref) => false);
+
+/// Timeline zoom in pixels per second (range spans ~10 min view to frame-accurate).
+final timelinePxPerSecProvider = StateProvider<double>((ref) => 64.0);

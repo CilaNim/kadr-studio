@@ -1,0 +1,31 @@
+[package]
+name = "kadr_ffi"
+edition.workspace = true
+version.workspace = true
+license.workspace = true
+
+[lib]
+name = "kadr_ffi"
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[features]
+default = []
+frb = ["dep:flutter_rust_bridge"]
+
+[dependencies]
+engine_timeline = { path = "../engine_timeline" }
+engine_render = { path = "../engine_render" }
+engine_audio = { path = "../engine_audio" }
+engine_media = { path = "../engine_media" }
+engine_ml = { path = "../engine_ml" }
+
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+parking_lot.workspace = true
+tracing.workspace = true
+flutter_rust_bridge = { version = "2", optional = true }
+
+[dev-dependencies]
+zip.workspace = true
