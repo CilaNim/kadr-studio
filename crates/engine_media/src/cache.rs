@@ -1,4 +1,3 @@
-use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 use lru::LruCache;
@@ -88,9 +87,8 @@ struct ByteLruState<K> {
 impl<K: Eq + std::hash::Hash> ByteLruState<K> {
     fn new(max_bytes: usize) -> Self {
         // Capacity is bounded by byte budget; use unbounded LRU slots with explicit byte eviction.
-        let cap = NonZeroUsize::new(usize::MAX / 2).unwrap_or(NonZeroUsize::MIN);
         Self {
-            lru: LruCache::new(cap),
+            lru: LruCache::unbounded(),
             used_bytes: 0,
             max_bytes,
             hits: 0,

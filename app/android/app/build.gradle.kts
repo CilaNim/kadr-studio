@@ -16,13 +16,13 @@ val hasReleaseSigning = !keystorePath.isNullOrBlank() &&
 
 android {
     namespace = "com.kadr.studio"
-    compileSdk = 34
+    compileSdk = 36
     ndkVersion = "26.1.10909125"
 
     defaultConfig {
         applicationId = "com.kadr.studio"
         minSdk = 26
-        targetSdk = 34
+        targetSdk = 36
         versionCode = 1
         versionName = "1.0.0"
 
