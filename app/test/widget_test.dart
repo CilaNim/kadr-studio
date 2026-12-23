@@ -228,6 +228,7 @@ void main() {
       expect(find.text('Whisper Tiny'), findsOneWidget);
       expect(find.text('Whisper Small'), findsOneWidget);
       expect(find.text('RVM Auto Cutout'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Selfie Segmentation'), 120);
       expect(find.text('Selfie Segmentation'), findsOneWidget);
     });
   });

@@ -404,10 +404,7 @@ impl TrueTypeData {
         const WE_HAVE_AN_X_AND_Y_SCALE: u16 = 0x0040;
         const WE_HAVE_A_TWO_BY_TWO: u16 = 0x0080;
 
-        loop {
-            let Ok(flags) = read_u16_be(slice, pos) else {
-                break;
-            };
+        while let Ok(flags) = read_u16_be(slice, pos) {
             let Ok(sub_gid) = read_u16_be(slice, pos + 2) else {
                 break;
             };

@@ -208,8 +208,8 @@ pub fn apply_bradford_white_balance(rgb: [f32; 3], temperature: f32, tint: f32) 
 
     // LMS -> Linear sRGB (inverse Bradford).
     [
-        (5.4722121 * l2 - 4.6419601 * m2 + 0.1696371 * s2).max(0.0),
-        (-1.1252419 * l2 + 2.2931709 * m2 - 0.1678952 * s2).max(0.0),
+        (5.4722121 * l2 - 4.641_96 * m2 + 0.1696371 * s2).max(0.0),
+        (-1.1252419 * l2 + 2.293_171 * m2 - 0.1678952 * s2).max(0.0),
         (0.0298016 * l2 - 0.1931807 * m2 + 1.1636479 * s2).max(0.0),
     ]
 }
@@ -358,7 +358,7 @@ pub fn grade_pixel_linear(
     if a.vignette.abs() > 1e-6 {
         let dx = uv[0] - 0.5;
         let dy = uv[1] - 0.5;
-        let dist = (dx * dx + dy * dy).sqrt() * 1.414_213_5;
+        let dist = (dx * dx + dy * dy).sqrt() * std::f32::consts::SQRT_2;
         let vig = smoothstep(0.35, 1.05, dist);
         let gain = (1.0 - a.vignette * 0.85 * vig).clamp(0.0, 2.0);
         out = [out[0] * gain, out[1] * gain, out[2] * gain];

@@ -85,10 +85,11 @@ class _SpeedPanelState extends ConsumerState<SpeedPanel> {
     KadrEngineBridge bridge,
   ) {
     final stepped = ((speed.rate / 0.05).round() * 0.05).clamp(0.1, 8.0);
-    return Padding(
+    return SingleChildScrollView(
       padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 8),
       child: Column(
         mainAxisAlignment: MainAxisAlignment.center,
+        mainAxisSize: MainAxisSize.min,
         children: [
           Text(
             '${stepped.toStringAsFixed(2)}x',

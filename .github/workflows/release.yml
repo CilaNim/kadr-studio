@@ -212,8 +212,8 @@ jobs:
         run: |
           set -euo pipefail
           flutter pub get
-          flutter build apk --release
-          flutter build appbundle --release
+          flutter build apk --release --android-skip-build-dependency-validation
+          flutter build appbundle --release --android-skip-build-dependency-validation
 
       - name: Collect Android artifacts
         run: |
