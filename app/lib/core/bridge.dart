@@ -2112,15 +2112,102 @@ class KadrEngineBridge {
     );
     _exportTimer?.cancel();
     _emit(_snapshot.copyWith(
+      clearSaveNotice: true,
       exportProgress: ExportProgress(
         running: true,
-        fraction: 0.0,
+        fraction: 0.05,
         framesDone: 0,
         totalFrames: totalFrames,
         etaSeconds: math.max(2, (totalFrames / 45).ceil()),
         stage: 'preparing',
       ),
     ));
+
+    final clipSpecs = _snapshot.mainClips
+        .where((c) => c.mediaRef.isNotEmpty)
+        .map((c) => <String, Object?>{
+              'path': c.mediaRef,
+              'source_in_us': c.sourceInUs,
+              'source_out_us': c.sourceOutUs,
+              'speed': c.speed.rate,
+              'volume': c.audio.volume,
+              'muted': c.audio.muted,
+            })
+        .toList();
+
+    if (clipSpecs.isNotEmpty) {
+      try {
+        final nativeRes = await _mediaChannel.invokeMethod<Map<Object?, Object?>>(
+          'exportTimeline',
+          {
+            'clips': clipSpecs,
+            'output_name': settings.outputPath,
+            'resolution': settings.resolution.label,
+            'fps': settings.fps,
+            'bitrate_mbps': settings.videoBitrateMbps,
+          },
+        );
+        final status = (nativeRes?['status'] as String?) ?? 'error';
+        final outPath = nativeRes?['path'] as String?;
+        if (status == 'ok' && outPath != null && outPath.isNotEmpty) {
+          _emit(_snapshot.copyWith(
+            exportProgress: ExportProgress(
+              running: false,
+              fraction: 1.0,
+              framesDone: totalFrames,
+              totalFrames: totalFrames,
+              etaSeconds: 0,
+              stage: 'done',
+              completed: true,
+              outputPath: outPath,
+            ),
+          ));
+          return;
+        }
+        if (status == 'cancelled') {
+          _emit(_snapshot.copyWith(
+            exportProgress: const ExportProgress(
+              running: false,
+              cancelled: true,
+              stage: 'cancelled',
+            ),
+          ));
+          return;
+        }
+        final msg = (nativeRes?['message'] as String?) ?? 'Не удалось собрать видеофайл';
+        _emit(_snapshot.copyWith(
+          exportProgress: const ExportProgress(
+            running: false,
+            cancelled: true,
+            stage: 'error',
+          ),
+          saveNotice: SaveNotice(
+            messageRu: 'Ошибка экспорта: $msg',
+            messageEn: 'Export failed: $msg',
+            isWarning: true,
+          ),
+        ));
+        return;
+      } on MissingPluginException {
+        // Headless / widget test environment — fall through to simulated timer.
+      } catch (e) {
+        debugPrint('[EXPORT] exportTimeline failed: $e');
+        _emit(_snapshot.copyWith(
+          exportProgress: const ExportProgress(
+            running: false,
+            cancelled: true,
+            stage: 'error',
+          ),
+          saveNotice: SaveNotice(
+            messageRu: 'Ошибка экспорта: $e',
+            messageEn: 'Export failed: $e',
+            isWarning: true,
+          ),
+        ));
+        return;
+      }
+    }
+
     await _dispatchNative('export_start', settings.toJson());
 
     int frame = 0;
@@ -2148,6 +2235,15 @@ class KadrEngineBridge {
 
   Future<void> cancelExport() async {
     _exportTimer?.cancel();
+    try {
+      await _mediaChannel.invokeMethod<void>('cancelExport', {
+        'path': _snapshot.exportProgress.outputPath ?? '',
+      });
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } catch (e) {
+      debugPrint('[EXPORT] cancelExport failed: $e');
+    }
     await _dispatchNative('export_cancel');
     _emit(_snapshot.copyWith(
       exportProgress: const ExportProgress(

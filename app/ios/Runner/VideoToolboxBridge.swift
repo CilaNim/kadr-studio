@@ -379,7 +379,123 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
     return true
   }
 
+  private var activeExportSession: AVAssetExportSession?
+
+  /// Real trim + concat export using AVMutableComposition + AVAssetExportSession.
+  /// Produces a playable MP4 file in `NSTemporaryDirectory()/kadr_exports/` ready for Photos or Files.
+  func exportTimeline(
+    clips: [[String: Any]],
+    outputName: String,
+    resolution: String,
+    completion: @escaping ([String: Any]) -> Void
+  ) {
+    let composition = AVMutableComposition()
+    guard let compVideo = composition.addMutableTrack(
+      withMediaType: .video,
+      preferredTrackID: kCMPersistentTrackID_Invalid
+    ) else {
+      completion(["status": "error", "message": "Unable to create video composition track"])
+      return
+    }
+    let compAudio = composition.addMutableTrack(
+      withMediaType: .audio,
+      preferredTrackID: kCMPersistentTrackID_Invalid
+    )
+
+    var insertCursor = CMTime.zero
+    var addedAny = false
+    var firstTransformApplied = false
+
+    for spec in clips {
+      guard let rawPath = spec["path"] as? String, !rawPath.isEmpty else { continue }
+      let (url, _) = resolveToPersistentURL(uriString: rawPath)
+      guard FileManager.default.fileExists(atPath: url.path) else { continue }
+      let asset = AVURLAsset(url: url)
+      let assetDurSec = CMTimeGetSeconds(asset.duration)
+      guard assetDurSec.isFinite && assetDurSec > 0 else { continue }
+
+      let inUs = (spec["source_in_us"] as? NSNumber)?.int64Value ?? 0
+      let outUs = (spec["source_out_us"] as? NSNumber)?.int64Value ?? Int64(assetDurSec * 1_000_000.0)
+      let startSec = max(0.0, min(Double(inUs) / 1_000_000.0, assetDurSec))
+      let endSec = max(startSec + 0.05, min(Double(outUs) / 1_000_000.0, assetDurSec))
+      let timeRange = CMTimeRange(
+        start: CMTime(seconds: startSec, preferredTimescale: 600),
+        duration: CMTime(seconds: endSec - startSec, preferredTimescale: 600)
+      )
+
+      if let srcVideo = asset.tracks(withMediaType: .video).first {
+        do {
+          try compVideo.insertTimeRange(timeRange, of: srcVideo, at: insertCursor)
+          if !firstTransformApplied {
+            compVideo.preferredTransform = srcVideo.preferredTransform
+            firstTransformApplied = true
+          }
+          addedAny = true
+        } catch {
+          print("[EXPORT] Failed to insert video range: \(error.localizedDescription)")
+          continue
+        }
+      }
+      if let compAudio = compAudio, let srcAudio = asset.tracks(withMediaType: .audio).first {
+        try? compAudio.insertTimeRange(timeRange, of: srcAudio, at: insertCursor)
+      }
+      insertCursor = CMTimeAdd(insertCursor, timeRange.duration)
+    }
+
+    guard addedAny else {
+      completion(["status": "error", "message": "No valid source video files found"])
+      return
+    }
+
+    let exportDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("kadr_exports", isDirectory: true)
+    try? FileManager.default.createDirectory(at: exportDir, withIntermediateDirectories: true)
+    let rawBase = (outputName as NSString).lastPathComponent
+    let sanitized = rawBase.replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+    let fileName = sanitized.lowercased().hasSuffix(".mp4") ? sanitized : "\(sanitized).mp4"
+    let outputURL = exportDir.appendingPathComponent(fileName.isEmpty ? "kadr_export.mp4" : fileName)
+    try? FileManager.default.removeItem(at: outputURL)
+
+    let preset: String = {
+      switch resolution.lowercased() {
+      case "720p": return AVAssetExportPreset1280x720
+      case "4k": return AVAssetExportPreset3840x2160
+      default: return AVAssetExportPreset1920x1080
+      }
+    }()
+    let finalPreset = AVAssetExportSession.exportPresets(compatibleWith: composition).contains(preset)
+      ? preset
+      : AVAssetExportPresetHighestQuality
+
+    guard let session = AVAssetExportSession(asset: composition, presetName: finalPreset) else {
+      completion(["status": "error", "message": "Could not create AVAssetExportSession"])
+      return
+    }
+    session.outputURL = outputURL
+    session.outputFileType = .mp4
+    session.shouldOptimizeForNetworkUse = true
+    activeExportSession = session
+
+    session.exportAsynchronously { [weak self] in
+      self?.activeExportSession = nil
+      switch session.status {
+      case .completed:
+        print("[EXPORT] Saved \(outputURL.path)")
+        completion(["status": "ok", "path": outputURL.path])
+      case .cancelled:
+        try? FileManager.default.removeItem(at: outputURL)
+        completion(["status": "cancelled", "message": "Export cancelled"])
+      default:
+        let msg = session.error?.localizedDescription ?? "Export failed"
+        print("[EXPORT] AVAssetExportSession failed: \(msg)")
+        try? FileManager.default.removeItem(at: outputURL)
+        completion(["status": "error", "message": msg])
+      }
+    }
+  }
+
   func cancelExport(outputURL: URL) {
+    activeExportSession?.cancelExport()
+    activeExportSession = nil
     assetWriter?.cancelWriting()
     teardownEncoder()
     try? FileManager.default.removeItem(at: outputURL)

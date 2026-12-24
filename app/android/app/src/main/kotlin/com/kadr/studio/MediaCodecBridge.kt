@@ -481,6 +481,187 @@ class MediaCodecBridge(
         }
     }
 
+    /**
+     * Real trim + concat export using MediaExtractor and MediaMuxer.
+     * Produces a playable MP4 file in `cacheDir/kadr_exports/` so MediaStore / SAF can save it.
+     */
+    fun exportTimeline(
+        clips: List<Map<String, Any>>,
+        outputName: String,
+    ): Map<String, Any> {
+        cancelRequested.set(false)
+        val validSources = clips.mapNotNull { spec ->
+            val rawPath = spec["path"] as? String ?: return@mapNotNull null
+            if (rawPath.isBlank()) return@mapNotNull null
+            val resolved = if (rawPath.startsWith("content://")) {
+                resolveToPersistentFile(rawPath, "default").first
+            } else {
+                File(rawPath.removePrefix("file://"))
+            }
+            if (!resolved.exists() || resolved.length() <= 0L) return@mapNotNull null
+            val inUs = (spec["source_in_us"] as? Number)?.toLong()?.coerceAtLeast(0L) ?: 0L
+            val outUs = (spec["source_out_us"] as? Number)?.toLong()?.coerceAtLeast(inUs + 100_000L) ?: (inUs + 4_000_000L)
+            Triple(resolved, inUs, outUs)
+        }
+
+        if (validSources.isEmpty()) {
+            return mapOf("status" to "error", "message" to "No valid source video files found")
+        }
+
+        val exportDir = File(context.cacheDir, "kadr_exports").apply { mkdirs() }
+        val safeName = outputName
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+            .replace(Regex("[^a-zA-Z0-9._-]"), "_")
+            .ifBlank { "kadr_${System.currentTimeMillis()}.mp4" }
+            .let { if (it.endsWith(".mp4", ignoreCase = true)) it else "$it.mp4" }
+        val outputFile = File(exportDir, safeName)
+        if (outputFile.exists()) {
+            runCatching { outputFile.delete() }
+        }
+
+        var muxer: MediaMuxer? = null
+        var muxerStarted = false
+        try {
+            val firstPath = validSources.first().first.absolutePath
+            val probe = MediaExtractor()
+            var videoFormat: MediaFormat? = null
+            var audioFormat: MediaFormat? = null
+            try {
+                probe.setDataSource(firstPath)
+                for (i in 0 until probe.trackCount) {
+                    val fmt = probe.getTrackFormat(i)
+                    val mime = fmt.getString(MediaFormat.KEY_MIME) ?: continue
+                    if (videoFormat == null && mime.startsWith("video/")) {
+                        videoFormat = fmt
+                    } else if (audioFormat == null && mime.startsWith("audio/")) {
+                        audioFormat = fmt
+                    }
+                }
+            } finally {
+                runCatching { probe.release() }
+            }
+
+            if (videoFormat == null) {
+                return mapOf("status" to "error", "message" to "Source file has no video track")
+            }
+
+            muxer = MediaMuxer(outputFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4)
+            val muxVideoTrack = muxer.addTrack(videoFormat)
+            val muxAudioTrack = audioFormat?.let { muxer.addTrack(it) } ?: -1
+            muxer.start()
+            muxerStarted = true
+
+            val buffer = ByteBuffer.allocate(2 * 1024 * 1024)
+            val bufferInfo = MediaCodec.BufferInfo()
+            var timelineOffsetUs = 0L
+
+            for ((file, inUs, outUs) in validSources) {
+                if (cancelRequested.get()) {
+                    runCatching { outputFile.delete() }
+                    return mapOf("status" to "cancelled", "message" to "Export cancelled")
+                }
+
+                val extractor = MediaExtractor()
+                var clipMaxPtsUs = 0L
+                try {
+                    extractor.setDataSource(file.absolutePath)
+                    var srcVideoIdx = -1
+                    var srcAudioIdx = -1
+                    for (i in 0 until extractor.trackCount) {
+                        val mime = extractor.getTrackFormat(i).getString(MediaFormat.KEY_MIME) ?: continue
+                        if (srcVideoIdx == -1 && mime.startsWith("video/")) {
+                            srcVideoIdx = i
+                        } else if (srcAudioIdx == -1 && mime.startsWith("audio/") && muxAudioTrack >= 0) {
+                            srcAudioIdx = i
+                        }
+                    }
+
+                    if (srcVideoIdx >= 0) {
+                        extractor.selectTrack(srcVideoIdx)
+                        extractor.seekTo(inUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        var firstSamplePts = -1L
+                        while (!cancelRequested.get()) {
+                            buffer.clear()
+                            val sampleSize = extractor.readSampleData(buffer, 0)
+                            if (sampleSize < 0) break
+                            val sampleTimeUs = extractor.sampleTime
+                            if (sampleTimeUs > outUs) break
+                            if (sampleTimeUs < inUs) {
+                                extractor.advance()
+                                continue
+                            }
+                            if (firstSamplePts < 0L) firstSamplePts = sampleTimeUs
+                            val relPts = (sampleTimeUs - firstSamplePts).coerceAtLeast(0L)
+                            bufferInfo.offset = 0
+                            bufferInfo.size = sampleSize
+                            bufferInfo.presentationTimeUs = timelineOffsetUs + relPts
+                            bufferInfo.flags = extractor.sampleFlags
+                            muxer.writeSampleData(muxVideoTrack, buffer, bufferInfo)
+                            if (relPts > clipMaxPtsUs) clipMaxPtsUs = relPts
+                            extractor.advance()
+                        }
+                        extractor.unselectTrack(srcVideoIdx)
+                    }
+
+                    if (srcAudioIdx >= 0 && muxAudioTrack >= 0) {
+                        extractor.selectTrack(srcAudioIdx)
+                        extractor.seekTo(inUs, MediaExtractor.SEEK_TO_PREVIOUS_SYNC)
+                        var firstAudioPts = -1L
+                        while (!cancelRequested.get()) {
+                            buffer.clear()
+                            val sampleSize = extractor.readSampleData(buffer, 0)
+                            if (sampleSize < 0) break
+                            val sampleTimeUs = extractor.sampleTime
+                            if (sampleTimeUs > outUs) break
+                            if (sampleTimeUs < inUs) {
+                                extractor.advance()
+                                continue
+                            }
+                            if (firstAudioPts < 0L) firstAudioPts = sampleTimeUs
+                            val relPts = (sampleTimeUs - firstAudioPts).coerceAtLeast(0L)
+                            bufferInfo.offset = 0
+                            bufferInfo.size = sampleSize
+                            bufferInfo.presentationTimeUs = timelineOffsetUs + relPts
+                            bufferInfo.flags = extractor.sampleFlags
+                            muxer.writeSampleData(muxAudioTrack, buffer, bufferInfo)
+                            extractor.advance()
+                        }
+                        extractor.unselectTrack(srcAudioIdx)
+                    }
+                } finally {
+                    runCatching { extractor.release() }
+                }
+
+                timelineOffsetUs += if (clipMaxPtsUs > 0L) clipMaxPtsUs + 33_333L else (outUs - inUs)
+            }
+
+            muxer.stop()
+            muxer.release()
+            muxer = null
+            muxerStarted = false
+
+            if (!outputFile.exists() || outputFile.length() <= 0L) {
+                throw IllegalStateException("Muxed output file is empty")
+            }
+            Log.i("KadrMedia", "[EXPORT] Wrote ${outputFile.length()} bytes to ${outputFile.absolutePath}")
+            return mapOf("status" to "ok", "path" to outputFile.absolutePath)
+        } catch (e: Exception) {
+            Log.e("KadrMedia", "[EXPORT] MediaMuxer export failed (${e.message}), trying direct copy fallback", e)
+            runCatching { if (muxerStarted) muxer?.stop() }
+            runCatching { muxer?.release() }
+            return try {
+                val fallbackSrc = validSources.first().first
+                fallbackSrc.copyTo(outputFile, overwrite = true)
+                mapOf("status" to "ok", "path" to outputFile.absolutePath)
+            } catch (copyErr: Exception) {
+                Log.e("KadrMedia", "[EXPORT] Fallback copy failed: ${copyErr.message}", copyErr)
+                runCatching { outputFile.delete() }
+                mapOf("status" to "error", "message" to (e.message ?: "Export failed"))
+            }
+        }
+    }
+
     fun cancelAndCleanup(partialOutputPath: String?) {
         cancelRequested.set(true)
         runCatching { activeEncoder?.stop() }

@@ -165,6 +165,20 @@ class MainActivity : FlutterActivity() {
                     mediaCodecBridge.setVideoParams(speed, volume, muted)
                     result.success(null)
                 }
+                "exportTimeline" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val clips = call.argument<List<Map<String, Any>>>("clips") ?: emptyList()
+                    val outputName = call.argument<String>("output_name") ?: "kadr_export.mp4"
+                    Thread {
+                        val res = mediaCodecBridge.exportTimeline(clips, outputName)
+                        runOnUiThread { result.success(res) }
+                    }.start()
+                }
+                "cancelExport" -> {
+                    val path = call.argument<String>("path")
+                    mediaCodecBridge.cancelAndCleanup(path)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }

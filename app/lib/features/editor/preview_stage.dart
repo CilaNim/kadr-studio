@@ -780,42 +780,49 @@ List<double> _buildCompositeColorMatrix(ColorGrade grade) {
   final a = grade.adjust;
   final expGain = math.pow(2.0, a.exposure.clamp(-2.0, 2.0)).toDouble();
 
-  // Subtle tonal shift from RGB Master curve midpoint & slope
-  final masterCurve = grade.curves.master;
-  double curveMidShift = 0.0;
-  double curveContrastBoost = 0.0;
-  if (masterCurve.length >= 2) {
-    final lo = masterCurve.first.y;
-    final hi = masterCurve.last.y;
-    curveContrastBoost = ((hi - lo) - 1.0) * 0.45;
-    double midSample = 0.5;
-    for (int i = 0; i < masterCurve.length - 1; i++) {
-      final p0 = masterCurve[i];
-      final p1 = masterCurve[i + 1];
-      if (0.5 >= p0.x && 0.5 <= p1.x) {
+  // Piecewise-linear sampler across any sorted curve (works for 2+ points including endpoint drags).
+  double sampleCurve(List<CurvePoint> pts, double x) {
+    if (pts.isEmpty) return x;
+    if (pts.length == 1) return pts.first.y.clamp(0.0, 1.0);
+    if (x <= pts.first.x) return pts.first.y.clamp(0.0, 1.0);
+    if (x >= pts.last.x) return pts.last.y.clamp(0.0, 1.0);
+    for (int i = 0; i < pts.length - 1; i++) {
+      final p0 = pts[i];
+      final p1 = pts[i + 1];
+      if (x >= p0.x && x <= p1.x) {
         final span = math.max(1e-5, p1.x - p0.x);
-        final t = (0.5 - p0.x) / span;
-        midSample = p0.y + (p1.y - p0.y) * t;
-        break;
+        final t = (x - p0.x) / span;
+        return (p0.y + (p1.y - p0.y) * t).clamp(0.0, 1.0);
       }
     }
-    curveMidShift = (midSample - 0.5) * 90.0;
+    return x;
   }
 
-  // Per-channel RGB curve bias
-  double channelBias(List<CurvePoint> pts) {
-    if (pts.length < 3) return 1.0;
-    double sum = 0;
-    for (final p in pts) {
-      sum += (p.y - p.x);
-    }
-    return (1.0 + (sum / pts.length) * 0.8).clamp(0.65, 1.45);
+  // Fit affine approximation (slope, offset in 0..255) to any RGB curve (Master, R, G, B).
+  ({double slope, double offset}) fitCurveAffine(List<CurvePoint> pts) {
+    if (pts.length < 2) return (slope: 1.0, offset: 0.0);
+    final y0 = sampleCurve(pts, 0.0);
+    final y25 = sampleCurve(pts, 0.25);
+    final y50 = sampleCurve(pts, 0.50);
+    final y75 = sampleCurve(pts, 0.75);
+    final y100 = sampleCurve(pts, 1.0);
+    final fullSlope = y100 - y0;
+    final midSlope = (y75 - y25) / 0.5;
+    final slope = (fullSlope * 0.55 + midSlope * 0.45).clamp(0.1, 3.0);
+    final avgY = (y0 + y25 + y50 + y75 + y100) / 5.0;
+    final offset = ((avgY - 0.5 * slope) * 255.0).clamp(-200.0, 200.0);
+    return (slope: slope, offset: offset);
   }
 
-  final contrast = (1.0 + a.contrast * 0.65 + curveContrastBoost).clamp(0.25, 2.2);
-  final brightOffset = a.brightness * 64.0 + a.shadows * 18.0 + a.highlights * 12.0 + curveMidShift;
+  final masterFit = fitCurveAffine(grade.curves.master);
+  final redFit = fitCurveAffine(grade.curves.red);
+  final greenFit = fitCurveAffine(grade.curves.green);
+  final blueFit = fitCurveAffine(grade.curves.blue);
+
+  final contrast = (1.0 + a.contrast * 0.65).clamp(0.25, 2.2) * masterFit.slope;
+  final brightOffset = a.brightness * 64.0 + a.shadows * 18.0 + a.highlights * 12.0;
   final fadeLift = a.fade.clamp(0.0, 1.0) * 45.0;
-  final cOffset = (1.0 - contrast) * 127.5 + brightOffset + fadeLift;
+  final cOffset = (1.0 - contrast) * 127.5 + brightOffset + fadeLift + masterFit.offset;
 
   // HSL aggregate saturation & luminance bias
   double hslSatSum = 0.0;
@@ -869,23 +876,21 @@ List<double> _buildCompositeColorMatrix(ColorGrade grade) {
   final sg = (1.0 - sat) * gw;
   final sb = (1.0 - sat) * bw;
 
-  final rGain = (1.0 + a.temperature * 0.18 + a.tint * 0.08) *
-      lutR *
-      channelBias(grade.curves.red);
-  final gGain = (1.0 - a.tint * 0.14) * lutG * channelBias(grade.curves.green);
-  final bGain = (1.0 - a.temperature * 0.18 + a.tint * 0.08) *
-      lutB *
-      channelBias(grade.curves.blue);
+  final rGain = (1.0 + a.temperature * 0.18 + a.tint * 0.08) * lutR * redFit.slope;
+  final gGain = (1.0 - a.tint * 0.14) * lutG * greenFit.slope;
+  final bGain = (1.0 - a.temperature * 0.18 + a.tint * 0.08) * lutB * blueFit.slope;
 
-  final rs = expGain * contrast * rGain.clamp(0.5, 1.6);
-  final gs = expGain * contrast * gGain.clamp(0.5, 1.6);
-  final bs = expGain * contrast * bGain.clamp(0.5, 1.6);
-  final totalOffset = cOffset + hslLumOffset;
+  final rs = expGain * contrast * rGain.clamp(0.15, 2.8);
+  final gs = expGain * contrast * gGain.clamp(0.15, 2.8);
+  final bs = expGain * contrast * bGain.clamp(0.15, 2.8);
+  final rOffset = cOffset + hslLumOffset + redFit.offset;
+  final gOffset = cOffset + hslLumOffset + greenFit.offset;
+  final bOffset = cOffset + hslLumOffset + blueFit.offset;
 
   return <double>[
-    (sr + sat) * rs, sg * rs, sb * rs, 0, totalOffset,
-    sr * gs, (sg + sat) * gs, sb * gs, 0, totalOffset,
-    sr * bs, sg * bs, (sb + sat) * bs, 0, totalOffset,
+    (sr + sat) * rs, sg * rs, sb * rs, 0, rOffset,
+    sr * gs, (sg + sat) * gs, sb * gs, 0, gOffset,
+    sr * bs, sg * bs, (sb + sat) * bs, 0, bOffset,
     0, 0, 0, 1, 0,
   ];
 }

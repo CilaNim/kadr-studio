@@ -36,12 +36,13 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
     if (progress.completed && !_handedOffToDestination && progress.outputPath != null) {
       _handedOffToDestination = true;
       final outPath = progress.outputPath!;
+      final baseName = outPath.split(RegExp(r'[/\\]')).last;
       WidgetsBinding.instance.addPostFrameCallback((_) {
         if (mounted) {
           bridge.exportToDestination(
             destination: _destination,
             localPath: outPath,
-            suggestedName: outPath,
+            suggestedName: baseName,
           );
         }
       });
@@ -284,6 +285,31 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
                 ],
               ),
               const SizedBox(height: 12),
+            ],
+            if (snap.saveNotice != null) ...[
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 8),
+                decoration: BoxDecoration(
+                  color: snap.saveNotice!.isWarning
+                      ? KadrColors.danger.withOpacity(0.14)
+                      : KadrColors.success.withOpacity(0.14),
+                  borderRadius: BorderRadius.circular(KadrSpacing.radiusSm),
+                  border: Border.all(
+                    color: snap.saveNotice!.isWarning
+                        ? KadrColors.danger.withOpacity(0.5)
+                        : KadrColors.success.withOpacity(0.5),
+                  ),
+                ),
+                child: Text(
+                  strings.isRu ? snap.saveNotice!.messageRu : snap.saveNotice!.messageEn,
+                  style: TextStyle(
+                    color: snap.saveNotice!.isWarning ? KadrColors.danger : KadrColors.success,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w600,
+                  ),
+                ),
+              ),
+              const SizedBox(height: 10),
             ],
             if (progress.running)
               OutlinedButton(

@@ -420,7 +420,7 @@ class _ColorPanelState extends ConsumerState<ColorPanel> {
                 return GestureDetector(
                   onTapUp: (d) => _addCurvePoint(clip, grade, d.localPosition, size, bridge),
                   onDoubleTapDown: (d) => _removeCurvePoint(clip, grade, d.localPosition, size, bridge),
-                  onPanStart: (d) => _startCurveDrag(pts, d.localPosition, size),
+                  onPanStart: (d) => _startCurveDrag(clip, grade, pts, d.localPosition, size, bridge),
                   onPanUpdate: (d) => _dragCurvePoint(clip, grade, d.localPosition, size, bridge),
                   onPanEnd: (_) => _draggingCurveIdx = null,
                   child: ClipRRect(
@@ -538,9 +538,16 @@ class _ColorPanelState extends ConsumerState<ColorPanel> {
     );
   }
 
-  void _startCurveDrag(List<CurvePoint> pts, Offset pos, Size size) {
+  void _startCurveDrag(
+    TimelineClip clip,
+    ColorGrade grade,
+    List<CurvePoint> pts,
+    Offset pos,
+    Size size,
+    KadrEngineBridge bridge,
+  ) {
     int? hit;
-    double best = 24;
+    double best = 34;
     for (int i = 0; i < pts.length; i++) {
       final screen = Offset(pts[i].x * size.width, (1 - pts[i].y) * size.height);
       final d = (screen - pos).distance;
@@ -548,6 +555,17 @@ class _ColorPanelState extends ConsumerState<ColorPanel> {
         best = d;
         hit = i;
       }
+    }
+    if (hit == null && pts.length < 16) {
+      final nx = (pos.dx / math.max(1, size.width)).clamp(0.02, 0.98).toDouble();
+      final ny = (1.0 - pos.dy / math.max(1, size.height)).clamp(0.0, 1.0).toDouble();
+      final newPt = CurvePoint(nx, ny);
+      final next = [...pts, newPt]..sort((a, b) => a.x.compareTo(b.x));
+      hit = next.indexOf(newPt);
+      bridge.setColorGrade(
+        clip.id,
+        grade.copyWith(curves: grade.curves.withChannel(_curveChannel, next)),
+      );
     }
     _draggingCurveIdx = hit;
   }

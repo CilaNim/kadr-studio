@@ -462,6 +462,19 @@ final class KadrStoragePicker: NSObject, UIDocumentPickerDelegate {
           let muted = (args?["muted"] as? Bool) ?? false
           vtBridge.setVideoParams(speed: speed, volume: volume, muted: muted)
           result(nil)
+        case "exportTimeline":
+          let clips = args?["clips"] as? [[String: Any]] ?? []
+          let outputName = args?["output_name"] as? String ?? "kadr_export.mp4"
+          let resolution = args?["resolution"] as? String ?? "1080p"
+          vtBridge.exportTimeline(clips: clips, outputName: outputName, resolution: resolution) { res in
+            DispatchQueue.main.async { result(res) }
+          }
+        case "cancelExport":
+          let rawPath = args?["path"] as? String ?? ""
+          if !rawPath.isEmpty {
+            vtBridge.cancelExport(outputURL: URL(fileURLWithPath: rawPath))
+          }
+          result(nil)
         default:
           result(FlutterMethodNotImplemented)
         }
