@@ -699,7 +699,7 @@ mod tests {
         assert!(preview_set_lifecycle(&handle, false, 1280, 720));
 
         // 5. Hold-Last-Valid-Frame preserves prior frame across None/seek.
-        let src = vec![200u8, 100u8, 50u8, 255u8].repeat(4 * 4);
+        let src = [200u8, 100u8, 50u8, 255u8].repeat(4 * 4);
         let first =
             preview_render_or_hold_last(&handle, clip_id, Some(src), 4, 4, 4, 4, false, 0)
                 .unwrap()
