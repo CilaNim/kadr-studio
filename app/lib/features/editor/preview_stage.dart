@@ -221,30 +221,42 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                                   }
                                 }
                                 if (snap.previewTextureId != null && activeVideo != null) {
-                                  return Transform.translate(
-                                    offset: Offset(activeVideo.transform.x, activeVideo.transform.y),
-                                    child: Transform.rotate(
-                                      angle: activeVideo.transform.rotationDeg * math.pi / 180,
-                                      child: Transform.scale(
-                                        scaleX: activeVideo.transform.scale *
-                                            (activeVideo.transform.mirrorX ? -1 : 1),
-                                        scaleY: activeVideo.transform.scale *
-                                            (activeVideo.transform.flipY ? -1 : 1),
-                                        child: Opacity(
-                                          opacity: activeVideo.transform.opacity.clamp(0.0, 1.0),
-                                          child: ColorFiltered(
-                                            colorFilter: ColorFilter.matrix(
-                                              holdOriginal
-                                                  ? _identityColorMatrix
-                                                  : _buildAdjustColorMatrix(
-                                                      activeVideo.colorGrade.adjust,
-                                                    ),
+                                  final videoClip = activeVideo;
+                                  return ValueListenableBuilder<bool>(
+                                    valueListenable: bridge.hasNativeFrame,
+                                    builder: (_, frameReady, __) {
+                                      if (!frameReady) {
+                                        return _PreviewPlaceholder(
+                                          clip: videoClip,
+                                          holdOriginal: holdOriginal,
+                                        );
+                                      }
+                                      return Transform.translate(
+                                        offset: Offset(videoClip.transform.x, videoClip.transform.y),
+                                        child: Transform.rotate(
+                                          angle: videoClip.transform.rotationDeg * math.pi / 180,
+                                          child: Transform.scale(
+                                            scaleX: videoClip.transform.scale *
+                                                (videoClip.transform.mirrorX ? -1 : 1),
+                                            scaleY: videoClip.transform.scale *
+                                                (videoClip.transform.flipY ? -1 : 1),
+                                            child: Opacity(
+                                              opacity: videoClip.transform.opacity.clamp(0.0, 1.0),
+                                              child: ColorFiltered(
+                                                colorFilter: ColorFilter.matrix(
+                                                  holdOriginal
+                                                      ? _identityColorMatrix
+                                                      : _buildAdjustColorMatrix(
+                                                          videoClip.colorGrade.adjust,
+                                                        ),
+                                                ),
+                                                child: Texture(textureId: snap.previewTextureId!),
+                                              ),
                                             ),
-                                            child: Texture(textureId: snap.previewTextureId!),
                                           ),
                                         ),
-                                      ),
-                                    ),
+                                      );
+                                    },
                                   );
                                 }
                                 return _PreviewPlaceholder(

@@ -36,6 +36,8 @@ class KadrEngineBridge {
   int _clockStartUs = 0;
   String? _lastSyncedVideoId;
   String? _lastSyncedVideoPath;
+  int _lastChannelSyncMs = 0;
+  final ValueNotifier<bool> hasNativeFrame = ValueNotifier<bool>(false);
   Timer? _exportTimer;
   Timer? _countdownTimer;
   Timer? _whisperTimer;
@@ -556,7 +558,7 @@ class KadrEngineBridge {
         if (activeVideo.id != _lastSyncedVideoId || activeVideo.mediaRef != _lastSyncedVideoPath) {
           _lastSyncedVideoId = activeVideo.id;
           _lastSyncedVideoPath = activeVideo.mediaRef;
-          await _mediaChannel.invokeMethod<bool>('loadVideo', {
+          final ok = await _mediaChannel.invokeMethod<bool>('loadVideo', {
             'path': activeVideo.mediaRef,
             'position_ms': posMs,
             'speed': speed,
@@ -564,6 +566,11 @@ class KadrEngineBridge {
             'muted': muted,
             'playing': playing,
           });
+          final ready = ok == true;
+          hasNativeFrame.value = ready;
+          if (!ready) {
+            debugPrint('KadrPreview: loadVideo returned false for ${activeVideo.mediaRef}');
+          }
         } else if (playing) {
           if (forceSeek) {
             await _mediaChannel.invokeMethod<void>('playVideo', {
@@ -586,11 +593,15 @@ class KadrEngineBridge {
           }
         }
       } on MissingPluginException {
-        // Headless / widget test environment.
+        hasNativeFrame.value = false;
       } on PlatformException catch (e) {
-        debugPrint('kadr/media_codec sync failed: ${e.message}');
+        hasNativeFrame.value = false;
+        debugPrint('KadrPreview: kadr/media_codec sync failed: ${e.message}');
       }
     } else {
+      hasNativeFrame.value = false;
+      _lastSyncedVideoId = null;
+      _lastSyncedVideoPath = null;
       try {
         await _mediaChannel.invokeMethod<void>('pauseVideo');
       } on MissingPluginException {
@@ -667,6 +678,7 @@ class KadrEngineBridge {
     _dispatchNative('playback_play', {'from_us': _clockStartUs});
 
     _playbackTimer?.cancel();
+    _lastChannelSyncMs = DateTime.now().millisecondsSinceEpoch;
     _playbackTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
       final elapsedUs = _clockStopwatch.elapsedMicroseconds;
       final next = _clockStartUs + elapsedUs;
@@ -677,7 +689,11 @@ class KadrEngineBridge {
         _syncNativePlayback(0, playing: false, forceSeek: true);
       } else {
         _emit(_snapshot.copyWith(playheadUs: next));
-        _syncNativePlayback(next, playing: true, forceSeek: false);
+        final nowMs = DateTime.now().millisecondsSinceEpoch;
+        if (nowMs - _lastChannelSyncMs >= 200) {
+          _lastChannelSyncMs = nowMs;
+          _syncNativePlayback(next, playing: true, forceSeek: false);
+        }
       }
     });
   }
@@ -1575,6 +1591,7 @@ class KadrEngineBridge {
     }
     _downloadTimers.clear();
     _controller.close();
+    hasNativeFrame.dispose();
   }
 
   static List<double> _buildSeedWaveform(int count) {

@@ -84,14 +84,14 @@ class ContextToolbar extends ConsumerWidget {
         _ToolbarItem(
           icon: Icons.title_rounded,
           label: strings.addText,
-          onTap: () async {
-            await bridge.addClip(
+          onTap: () {
+            openPanel(EditorPanel.overlay);
+            bridge.addClip(
               trackKind: TrackKind.text,
               kind: ClipKind.text,
               label: strings.addText,
               durationUs: 3000000,
             );
-            openPanel(EditorPanel.overlay);
           },
         ),
         _ToolbarItem(
