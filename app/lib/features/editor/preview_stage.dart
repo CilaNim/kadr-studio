@@ -232,7 +232,16 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                                             (activeVideo.transform.flipY ? -1 : 1),
                                         child: Opacity(
                                           opacity: activeVideo.transform.opacity.clamp(0.0, 1.0),
-                                          child: Texture(textureId: snap.previewTextureId!),
+                                          child: ColorFiltered(
+                                            colorFilter: ColorFilter.matrix(
+                                              holdOriginal
+                                                  ? _identityColorMatrix
+                                                  : _buildAdjustColorMatrix(
+                                                      activeVideo.colorGrade.adjust,
+                                                    ),
+                                            ),
+                                            child: Texture(textureId: snap.previewTextureId!),
+                                          ),
                                         ),
                                       ),
                                     ),
@@ -660,4 +669,47 @@ class _MaskGuidePainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant _MaskGuidePainter oldDelegate) =>
       oldDelegate.mask != mask;
+}
+
+const List<double> _identityColorMatrix = <double>[
+  1, 0, 0, 0, 0,
+  0, 1, 0, 0, 0,
+  0, 0, 1, 0, 0,
+  0, 0, 0, 1, 0,
+];
+
+/// Builds a 4x5 RGBA color matrix matching `ColorAdjust` for live preview feedback
+/// on the hardware video `Texture` surface (exposure, brightness, contrast, Rec.709
+/// saturation, temperature, tint, and fade black-lift).
+List<double> _buildAdjustColorMatrix(ColorAdjust a) {
+  final expGain = math.pow(2.0, a.exposure.clamp(-2.0, 2.0)).toDouble();
+  final contrast = (1.0 + a.contrast * 0.65).clamp(0.25, 2.2);
+  final brightOffset = a.brightness * 64.0;
+  final fadeLift = a.fade.clamp(0.0, 1.0) * 45.0;
+  final cOffset = (1.0 - contrast) * 127.5 + brightOffset + fadeLift;
+
+  // Rec.709 saturation blend matrix
+  final sat = (1.0 + a.saturation + a.vibrance * 0.45).clamp(0.0, 2.5);
+  const rw = 0.2126;
+  const gw = 0.7152;
+  const bw = 0.0722;
+  final sr = (1.0 - sat) * rw;
+  final sg = (1.0 - sat) * gw;
+  final sb = (1.0 - sat) * bw;
+
+  // Temperature (warm = +R / -B) & Tint (+magenta = +R,+B / -G)
+  final rGain = (1.0 + a.temperature * 0.18 + a.tint * 0.08).clamp(0.5, 1.6);
+  final gGain = (1.0 - a.tint * 0.14).clamp(0.5, 1.6);
+  final bGain = (1.0 - a.temperature * 0.18 + a.tint * 0.08).clamp(0.5, 1.6);
+
+  final rs = expGain * contrast * rGain;
+  final gs = expGain * contrast * gGain;
+  final bs = expGain * contrast * bGain;
+
+  return <double>[
+    (sr + sat) * rs, sg * rs, sb * rs, 0, cOffset,
+    sr * gs, (sg + sat) * gs, sb * gs, 0, cOffset,
+    sr * bs, sg * bs, (sb + sat) * bs, 0, cOffset,
+    0, 0, 0, 1, 0,
+  ];
 }

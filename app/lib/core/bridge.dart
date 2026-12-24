@@ -526,9 +526,28 @@ class KadrEngineBridge {
     }
 
     _pushUndoPoint();
+    var existingClips = List<TimelineClip>.from(_snapshot.clips);
+    var nextPlayheadUs = _snapshot.playheadUs;
+    if (resolvedPath.isNotEmpty) {
+      if (trackKind == TrackKind.main) {
+        final mainOnly = existingClips.where((c) => c.trackKind == TrackKind.main).toList();
+        if (mainOnly.isNotEmpty && mainOnly.every((c) => c.mediaRef.isEmpty)) {
+          existingClips = existingClips.where((c) => c.trackKind != TrackKind.main).toList();
+          nextPlayheadUs = 0;
+        }
+      } else if (trackKind == TrackKind.audio) {
+        final audioOnly = existingClips.where((c) => c.trackKind == TrackKind.audio).toList();
+        if (audioOnly.isNotEmpty && audioOnly.every((c) => c.mediaRef.isEmpty)) {
+          existingClips = existingClips.where((c) => c.trackKind != TrackKind.audio).toList();
+        }
+      }
+    }
+
     final startUs = trackKind == TrackKind.main
-        ? _snapshot.mainClips.fold<int>(0, (acc, c) => math.max(acc, c.timelineEndUs))
-        : _snapshot.playheadUs;
+        ? existingClips
+            .where((c) => c.trackKind == TrackKind.main)
+            .fold<int>(0, (acc, c) => math.max(acc, c.timelineEndUs))
+        : nextPlayheadUs;
     final clip = TimelineClip(
       id: _nextId(kind.name),
       trackKind: trackKind,
@@ -543,11 +562,18 @@ class KadrEngineBridge {
           ? _buildSeedWaveform(96)
           : const [],
     );
-    final next = [..._snapshot.clips, clip];
+    final next = [...existingClips, clip];
     if (trackKind == TrackKind.main) _rippleMainTrack(next);
-    _emit(_snapshot.copyWith(clips: next, selectedClipId: clip.id));
+    if (resolvedPath.isNotEmpty && !_snapshot.isPlaying && trackKind == TrackKind.main) {
+      nextPlayheadUs = clip.timelineStartUs;
+    }
+    _emit(_snapshot.copyWith(
+      clips: next,
+      selectedClipId: clip.id,
+      playheadUs: nextPlayheadUs,
+    ));
     if (resolvedPath.isNotEmpty) {
-      await _syncNativePlayback(_snapshot.playheadUs, playing: _snapshot.isPlaying, forceSeek: true);
+      await _syncNativePlayback(nextPlayheadUs, playing: _snapshot.isPlaying, forceSeek: true);
     }
     await _dispatchNative('timeline_add_clip', {
       'id': clip.id,
@@ -1302,6 +1328,19 @@ class KadrEngineBridge {
 
   void resetExportProgress() {
     _emit(_snapshot.copyWith(exportProgress: const ExportProgress()));
+  }
+
+  void handleAppLifecycle(bool paused) {
+    if (paused) {
+      _playbackTimer?.cancel();
+      _clockStopwatch.stop();
+      if (_snapshot.isPlaying) {
+        _emit(_snapshot.copyWith(isPlaying: false));
+      }
+      _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: false);
+    } else {
+      _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: true);
+    }
   }
 
   void dispose() {

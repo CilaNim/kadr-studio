@@ -21,15 +21,32 @@ class EditorScreen extends ConsumerStatefulWidget {
   ConsumerState<EditorScreen> createState() => _EditorScreenState();
 }
 
-class _EditorScreenState extends ConsumerState<EditorScreen> {
+class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBindingObserver {
   static const List<int> _fpsChoices = [24, 25, 30, 50, 60];
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     Future.microtask(() {
       ref.read(engineBridgeProvider).initializePreviewTexture();
     });
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    super.dispose();
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    final bridge = ref.read(engineBridgeProvider);
+    if (state == AppLifecycleState.paused || state == AppLifecycleState.inactive) {
+      bridge.handleAppLifecycle(true);
+    } else if (state == AppLifecycleState.resumed) {
+      bridge.handleAppLifecycle(false);
+    }
   }
 
   Future<void> _showAspectPicker() async {
