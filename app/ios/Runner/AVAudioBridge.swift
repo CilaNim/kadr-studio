@@ -9,11 +9,26 @@ final class AVAudioBridge {
   private var voiceoverURL: URL?
   private var activePlayers: [String: AVPlayer] = [:]
   private var playerPaths: [String: String] = [:]
+  private var interruptionObserver: NSObjectProtocol?
 
   init() {
     engine.attach(playerNode)
     let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
     engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+    interruptionObserver = NotificationCenter.default.addObserver(
+      forName: AVAudioSession.interruptionNotification,
+      object: nil,
+      queue: .main
+    ) { [weak self] note in
+      guard let self = self,
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+      if type == .began {
+        self.pauseAllAudio()
+      } else if type == .ended {
+        try? AVAudioSession.sharedInstance().setActive(true)
+      }
+    }
   }
 
   func configureSession(forRecording: Bool) {
@@ -131,6 +146,9 @@ final class AVAudioBridge {
   }
 
   deinit {
+    if let obs = interruptionObserver {
+      NotificationCenter.default.removeObserver(obs)
+    }
     pauseAllAudio()
     recorder?.stop()
     playerNode.stop()

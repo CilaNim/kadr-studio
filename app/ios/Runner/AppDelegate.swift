@@ -4,9 +4,17 @@ import UIKit
 @main
 @objc class AppDelegate: FlutterAppDelegate {
   private var engineChannel: FlutterMethodChannel?
+  private var storageChannel: FlutterMethodChannel?
   private var videoToolboxBridge: VideoToolboxBridge?
   private var audioBridge: AVAudioBridge?
   private var memoryObserver: MemoryWarningObserver?
+
+  private func autosaveURL() -> URL {
+    let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    try? FileManager.default.createDirectory(at: base, withIntermediateDirectories: true)
+    return base.appendingPathComponent("kadr_autosave.json")
+  }
 
   override func application(
     _ application: UIApplication,
@@ -17,21 +25,66 @@ import UIKit
     if let controller = window?.rootViewController as? FlutterViewController {
       let messenger = controller.binaryMessenger
       let engineChan = FlutterMethodChannel(name: "kadr/engine", binaryMessenger: messenger)
+      let storageChan = FlutterMethodChannel(name: "kadr/storage", binaryMessenger: messenger)
       let mediaChan = FlutterMethodChannel(name: "kadr/media_codec", binaryMessenger: messenger)
       let audioChan = FlutterMethodChannel(name: "kadr/audio", binaryMessenger: messenger)
 
       let vtBridge = VideoToolboxBridge(textureRegistry: controller.engine.textureRegistry)
       let avAudio = AVAudioBridge()
-      let memObserver = MemoryWarningObserver { level in
-        DispatchQueue.main.async {
-          engineChan.invokeMethod("onTrimMemory", arguments: level)
+      let memObserver = MemoryWarningObserver(
+        onPressure: { level in
+          DispatchQueue.main.async {
+            engineChan.invokeMethod("onTrimMemory", arguments: level)
+          }
+        },
+        onSaveState: {
+          DispatchQueue.main.async {
+            engineChan.invokeMethod("onSaveNow", arguments: nil)
+          }
         }
-      }
+      )
 
       self.engineChannel = engineChan
+      self.storageChannel = storageChan
       self.videoToolboxBridge = vtBridge
       self.audioBridge = avAudio
       self.memoryObserver = memObserver
+
+      storageChan.setMethodCallHandler { [weak self] call, result in
+        guard let self = self else {
+          result(nil)
+          return
+        }
+        switch call.method {
+        case "saveState":
+          guard let args = call.arguments as? [String: Any],
+                let json = args["json"] as? String,
+                let data = json.data(using: .utf8) else {
+            result(FlutterError(code: "INVALID_STATE", message: "Missing json payload", details: nil))
+            return
+          }
+          do {
+            try data.write(to: self.autosaveURL(), options: .atomic)
+            result(true)
+          } catch {
+            result(FlutterError(code: "SAVE_FAILED", message: error.localizedDescription, details: nil))
+          }
+        case "loadState":
+          let url = self.autosaveURL()
+          guard FileManager.default.fileExists(atPath: url.path) else {
+            result(nil)
+            return
+          }
+          do {
+            let content = try String(contentsOf: url, encoding: .utf8)
+            result(content)
+          } catch {
+            result(nil)
+          }
+        default:
+          result(FlutterMethodNotImplemented)
+        }
+      }
 
       engineChan.setMethodCallHandler { call, result in
         if call.method == "dispatch" {
@@ -114,5 +167,17 @@ import UIKit
     }
 
     return super.application(application, didFinishLaunchingWithOptions: launchOptions)
+  }
+
+  override func applicationDidEnterBackground(_ application: UIApplication) {
+    engineChannel?.invokeMethod("onSaveNow", arguments: nil)
+    audioBridge?.pauseAllAudio()
+    videoToolboxBridge?.pauseVideo()
+    super.applicationDidEnterBackground(application)
+  }
+
+  override func applicationWillTerminate(_ application: UIApplication) {
+    engineChannel?.invokeMethod("onSaveNow", arguments: nil)
+    super.applicationWillTerminate(application)
   }
 }

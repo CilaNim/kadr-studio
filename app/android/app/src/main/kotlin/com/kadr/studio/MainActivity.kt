@@ -1,5 +1,6 @@
 package com.kadr.studio
 
+import java.io.File
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
@@ -18,14 +19,46 @@ class MainActivity : FlutterActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
 
         engineChannel = MethodChannel(messenger, "kadr/engine")
+        val storageChannel = MethodChannel(messenger, "kadr/storage")
         mediaCodecBridge = MediaCodecBridge(this, flutterEngine.renderer)
         audioBridge = OboeAudioBridge(this)
         memoryTrimListener = MemoryTrimListener { level ->
             runOnUiThread {
+                engineChannel.invokeMethod("onSaveNow", null)
                 engineChannel.invokeMethod("onTrimMemory", level)
             }
         }
         application.registerComponentCallbacks(memoryTrimListener)
+
+        storageChannel.setMethodCallHandler { call, result ->
+            val target = File(filesDir, "kadr_autosave.json")
+            val tmp = File(filesDir, "kadr_autosave.json.tmp")
+            when (call.method) {
+                "saveState" -> {
+                    val json = call.argument<String>("json")
+                    if (json == null) {
+                        result.error("INVALID_STATE", "Missing json payload", null)
+                    } else {
+                        runCatching {
+                            tmp.writeText(json, Charsets.UTF_8)
+                            if (!tmp.renameTo(target)) {
+                                target.writeText(json, Charsets.UTF_8)
+                                tmp.delete()
+                            }
+                        }.onSuccess {
+                            result.success(true)
+                        }.onFailure { e ->
+                            result.error("SAVE_FAILED", e.message, null)
+                        }
+                    }
+                }
+                "loadState" -> {
+                    val content = if (target.exists()) runCatching { target.readText(Charsets.UTF_8) }.getOrNull() else null
+                    result.success(content)
+                }
+                else -> result.notImplemented()
+            }
+        }
 
         engineChannel.setMethodCallHandler { call, result ->
             when (call.method) {
@@ -123,6 +156,13 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+    }
+
+    override fun onStop() {
+        if (::engineChannel.isInitialized) {
+            engineChannel.invokeMethod("onSaveNow", null)
+        }
+        super.onStop()
     }
 
     override fun onTrimMemory(level: Int) {

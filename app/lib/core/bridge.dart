@@ -21,6 +21,7 @@ class KadrEngineBridge {
   }
 
   static const MethodChannel _engineChannel = MethodChannel('kadr/engine');
+  static const MethodChannel _storageChannel = MethodChannel('kadr/storage');
   static const MethodChannel _mediaChannel = MethodChannel('kadr/media_codec');
   static const MethodChannel _audioChannel = MethodChannel('kadr/audio');
 
@@ -38,6 +39,8 @@ class KadrEngineBridge {
   Timer? _exportTimer;
   Timer? _countdownTimer;
   Timer? _whisperTimer;
+  Timer? _saveDebounceTimer;
+  bool _restoredOnce = false;
   int _idCounter = 100;
 
   late EngineSnapshot _snapshot;
@@ -47,8 +50,11 @@ class KadrEngineBridge {
   void _registerPlatformCallbacks() {
     _engineChannel.setMethodCallHandler((call) async {
       switch (call.method) {
+        case 'onSaveNow':
+          await persistStateNow();
         case 'onTrimMemory':
           final level = (call.arguments as int?) ?? 0;
+          await persistStateNow();
           await onTrimMemory(level);
         case 'onExportProgress':
           final map = call.arguments as Map<Object?, Object?>?;
@@ -100,6 +106,7 @@ class KadrEngineBridge {
   }
 
   void _emit(EngineSnapshot next) {
+    final prevClips = _snapshot.clips;
     _snapshot = next.copyWith(
       canUndo: _undoStack.isNotEmpty,
       canRedo: _redoStack.isNotEmpty,
@@ -107,6 +114,217 @@ class KadrEngineBridge {
     if (!_controller.isClosed) {
       _controller.add(_snapshot);
     }
+    if (!identical(prevClips, _snapshot.clips) && !_snapshot.isPlaying) {
+      _scheduleAutosave();
+    }
+  }
+
+  void _scheduleAutosave() {
+    _saveDebounceTimer?.cancel();
+    _saveDebounceTimer = Timer(const Duration(milliseconds: 600), () {
+      persistStateNow();
+    });
+  }
+
+  Future<void> persistStateNow() async {
+    _saveDebounceTimer?.cancel();
+    try {
+      final payload = jsonEncode({
+        'version': 1,
+        'active_project_id': _snapshot.activeProjectId,
+        'active_project_name': _snapshot.activeProjectName,
+        'aspect_ratio': _snapshot.aspectRatio.name,
+        'fps': _snapshot.fps,
+        'playhead_us': _snapshot.playheadUs,
+        'beat_snap_enabled': _snapshot.beatSnapEnabled,
+        'selected_clip_id': _snapshot.selectedClipId,
+        'clips': _snapshot.clips.map(_clipToMap).toList(),
+      });
+      await _storageChannel.invokeMethod<bool>('saveState', {'json': payload});
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } on PlatformException catch (e) {
+      debugPrint('kadr/storage saveState failed: ${e.message}');
+    }
+  }
+
+  Future<void> restorePersistedState() async {
+    if (_restoredOnce) return;
+    _restoredOnce = true;
+    try {
+      final raw = await _storageChannel.invokeMethod<String>('loadState');
+      if (raw == null || raw.isEmpty) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      final rawClips = map['clips'] as List<dynamic>? ?? const [];
+      if (rawClips.isEmpty) return;
+      final restoredClips = rawClips
+          .whereType<Map<String, dynamic>>()
+          .map(_clipFromMap)
+          .toList();
+      if (restoredClips.isEmpty) return;
+
+      final ratioName = map['aspect_ratio'] as String?;
+      final ratio = KadrAspectRatio.values.firstWhere(
+        (r) => r.name == ratioName,
+        orElse: () => _snapshot.aspectRatio,
+      );
+      final playhead = (map['playhead_us'] as num?)?.toInt() ?? 0;
+      final selId = map['selected_clip_id'] as String?;
+      _emit(_snapshot.copyWith(
+        activeProjectId: (map['active_project_id'] as String?) ?? _snapshot.activeProjectId,
+        activeProjectName: (map['active_project_name'] as String?) ?? _snapshot.activeProjectName,
+        aspectRatio: ratio,
+        fps: (map['fps'] as num?)?.toInt() ?? _snapshot.fps,
+        playheadUs: playhead,
+        beatSnapEnabled: (map['beat_snap_enabled'] as bool?) ?? _snapshot.beatSnapEnabled,
+        clips: restoredClips,
+        selectedClipId: selId ?? restoredClips.first.id,
+      ));
+      await _syncNativePlayback(playhead, playing: false, forceSeek: true);
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } catch (e) {
+      debugPrint('kadr/storage loadState failed: $e');
+    }
+  }
+
+  static Map<String, Object?> _clipToMap(TimelineClip c) => {
+        'id': c.id,
+        'track_kind': c.trackKind.name,
+        'kind': c.kind.name,
+        'label': c.label,
+        'media_ref': c.mediaRef,
+        'track_index': c.trackIndex,
+        'timeline_start_us': c.timelineStartUs,
+        'source_in_us': c.sourceInUs,
+        'source_out_us': c.sourceOutUs,
+        'speed_rate': c.speed.rate,
+        'keep_pitch': c.speed.keepPitch,
+        'reversed': c.reversed,
+        'frozen': c.frozen,
+        'blend_mode': c.blendMode.name,
+        'fx': c.fx.name,
+        'fx_intensity': c.fxIntensity,
+        'transition_in': c.transitionIn.name,
+        'transition_duration_us': c.transitionDurationUs,
+        'volume': c.audio.volume,
+        'muted': c.audio.muted,
+        'fade_in_us': c.audio.fadeInUs,
+        'fade_out_us': c.audio.fadeOutUs,
+        'denoise': c.audio.denoise,
+        'beat_markers_us': c.audio.beatMarkersUs,
+        'keyframes_us': c.keyframesUs,
+        'audio_keyframes_us': c.audioKeyframesUs,
+        'tx': c.transform.x,
+        'ty': c.transform.y,
+        'scale': c.transform.scale,
+        'rot': c.transform.rotationDeg,
+        'mirror_x': c.transform.mirrorX,
+        'flip_y': c.transform.flipY,
+        'opacity': c.transform.opacity,
+        'exposure': c.colorGrade.adjust.exposure,
+        'contrast': c.colorGrade.adjust.contrast,
+        'brightness': c.colorGrade.adjust.brightness,
+        'saturation': c.colorGrade.adjust.saturation,
+        'vibrance': c.colorGrade.adjust.vibrance,
+        'temperature': c.colorGrade.adjust.temperature,
+        'tint': c.colorGrade.adjust.tint,
+        'highlights': c.colorGrade.adjust.highlights,
+        'shadows': c.colorGrade.adjust.shadows,
+        'fade': c.colorGrade.adjust.fade,
+        'sharpen': c.colorGrade.adjust.sharpen,
+        'vignette': c.colorGrade.adjust.vignette,
+        'grain': c.colorGrade.adjust.grain,
+      };
+
+  static TimelineClip _clipFromMap(Map<String, dynamic> m) {
+    final trackKind = TrackKind.values.firstWhere(
+      (v) => v.name == m['track_kind'],
+      orElse: () => TrackKind.main,
+    );
+    final kind = ClipKind.values.firstWhere(
+      (v) => v.name == m['kind'],
+      orElse: () => ClipKind.video,
+    );
+    final blendMode = BlendModeKind.values.firstWhere(
+      (v) => v.name == m['blend_mode'],
+      orElse: () => BlendModeKind.normal,
+    );
+    final fx = FxKind.values.firstWhere(
+      (v) => v.name == m['fx'],
+      orElse: () => FxKind.none,
+    );
+    final transitionIn = TransitionKind.values.firstWhere(
+      (v) => v.name == m['transition_in'],
+      orElse: () => TransitionKind.none,
+    );
+    return TimelineClip(
+      id: (m['id'] as String?) ?? 'clip_restored',
+      trackKind: trackKind,
+      kind: kind,
+      label: (m['label'] as String?) ?? 'Clip',
+      mediaRef: (m['media_ref'] as String?) ?? '',
+      trackIndex: (m['track_index'] as num?)?.toInt() ?? 0,
+      timelineStartUs: (m['timeline_start_us'] as num?)?.toInt() ?? 0,
+      sourceInUs: (m['source_in_us'] as num?)?.toInt() ?? 0,
+      sourceOutUs: (m['source_out_us'] as num?)?.toInt() ?? 4000000,
+      speed: SpeedConfig(
+        rate: (m['speed_rate'] as num?)?.toDouble() ?? 1.0,
+        keepPitch: (m['keep_pitch'] as bool?) ?? true,
+      ),
+      reversed: (m['reversed'] as bool?) ?? false,
+      frozen: (m['frozen'] as bool?) ?? false,
+      blendMode: blendMode,
+      fx: fx,
+      fxIntensity: (m['fx_intensity'] as num?)?.toDouble() ?? 0.6,
+      transitionIn: transitionIn,
+      transitionDurationUs: (m['transition_duration_us'] as num?)?.toInt() ?? 400000,
+      audio: AudioClipConfig(
+        volume: (m['volume'] as num?)?.toDouble() ?? 1.0,
+        muted: (m['muted'] as bool?) ?? false,
+        fadeInUs: (m['fade_in_us'] as num?)?.toInt() ?? 0,
+        fadeOutUs: (m['fade_out_us'] as num?)?.toInt() ?? 0,
+        denoise: (m['denoise'] as num?)?.toDouble() ?? 0.0,
+        beatMarkersUs: (m['beat_markers_us'] as List<dynamic>? ?? const [])
+            .map((e) => (e as num).toInt())
+            .toList(),
+      ),
+      keyframesUs: (m['keyframes_us'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      audioKeyframesUs: (m['audio_keyframes_us'] as List<dynamic>? ?? const [])
+          .map((e) => (e as num).toInt())
+          .toList(),
+      waveformPeaks: kind == ClipKind.audio || kind == ClipKind.voiceover
+          ? _buildSeedWaveform(96)
+          : const [],
+      transform: Transform2D(
+        x: (m['tx'] as num?)?.toDouble() ?? 0.0,
+        y: (m['ty'] as num?)?.toDouble() ?? 0.0,
+        scale: (m['scale'] as num?)?.toDouble() ?? 1.0,
+        rotationDeg: (m['rot'] as num?)?.toDouble() ?? 0.0,
+        mirrorX: (m['mirror_x'] as bool?) ?? false,
+        flipY: (m['flip_y'] as bool?) ?? false,
+        opacity: (m['opacity'] as num?)?.toDouble() ?? 1.0,
+      ),
+      colorGrade: ColorGrade(
+        adjust: ColorAdjust(
+          exposure: (m['exposure'] as num?)?.toDouble() ?? 0.0,
+          contrast: (m['contrast'] as num?)?.toDouble() ?? 0.0,
+          brightness: (m['brightness'] as num?)?.toDouble() ?? 0.0,
+          saturation: (m['saturation'] as num?)?.toDouble() ?? 0.0,
+          vibrance: (m['vibrance'] as num?)?.toDouble() ?? 0.0,
+          temperature: (m['temperature'] as num?)?.toDouble() ?? 0.0,
+          tint: (m['tint'] as num?)?.toDouble() ?? 0.0,
+          highlights: (m['highlights'] as num?)?.toDouble() ?? 0.0,
+          shadows: (m['shadows'] as num?)?.toDouble() ?? 0.0,
+          fade: (m['fade'] as num?)?.toDouble() ?? 0.0,
+          sharpen: (m['sharpen'] as num?)?.toDouble() ?? 0.0,
+          vignette: (m['vignette'] as num?)?.toDouble() ?? 0.0,
+          grain: (m['grain'] as num?)?.toDouble() ?? 0.0,
+        ),
+      ),
+    );
   }
 
   void _rippleMainTrack(List<TimelineClip> clips) {
@@ -137,6 +355,7 @@ class KadrEngineBridge {
     } on MissingPluginException {
       // Headless / test environment.
     }
+    await restorePersistedState();
   }
 
   Future<void> onTrimMemory(int level) async {
@@ -1337,6 +1556,7 @@ class KadrEngineBridge {
       if (_snapshot.isPlaying) {
         _emit(_snapshot.copyWith(isPlaying: false));
       }
+      persistStateNow();
       _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: false);
     } else {
       _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: true);
@@ -1344,6 +1564,7 @@ class KadrEngineBridge {
   }
 
   void dispose() {
+    _saveDebounceTimer?.cancel();
     _playbackTimer?.cancel();
     _clockStopwatch.stop();
     _exportTimer?.cancel();
