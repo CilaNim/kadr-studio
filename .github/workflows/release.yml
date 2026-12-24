@@ -258,6 +258,7 @@ jobs:
     timeout-minutes: 45
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
+      IPHONEOS_DEPLOYMENT_TARGET: '15.0'
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -360,6 +361,7 @@ jobs:
             ld_flags.unshift('$(inherited)') unless ld_flags.include?('$(inherited)')
             ld_flags << '-lkadr_ffi' unless ld_flags.include?('-lkadr_ffi')
             config.build_settings['OTHER_LDFLAGS'] = ld_flags
+            config.build_settings['IPHONEOS_DEPLOYMENT_TARGET'] = '15.0'
           end
 
           project.save
@@ -391,12 +393,14 @@ jobs:
       - name: Package IPA
         run: |
           set -euo pipefail
+          test -d app/build/ios/iphoneos/Runner.app
           IPA_STAGE="${RUNNER_TEMP}/ipa-stage"
           rm -rf "$IPA_STAGE"
           mkdir -p "${IPA_STAGE}/Payload" dist
           cp -R app/build/ios/iphoneos/Runner.app "${IPA_STAGE}/Payload/"
           (cd "$IPA_STAGE" && zip -qry "${GITHUB_WORKSPACE}/dist/KadrStudio-${TAG}-ios.ipa" Payload)
           rm -rf "$IPA_STAGE"
+          test -s "${GITHUB_WORKSPACE}/dist/KadrStudio-${TAG}-ios.ipa"
           ls -lh dist/
 
       - name: Guardrail — ensure no ML weights in Runner.app or IPA

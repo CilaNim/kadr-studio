@@ -20,7 +20,7 @@ import UIKit
       let mediaChan = FlutterMethodChannel(name: "kadr/media_codec", binaryMessenger: messenger)
       let audioChan = FlutterMethodChannel(name: "kadr/audio", binaryMessenger: messenger)
 
-      let vtBridge = VideoToolboxBridge(textureRegistry: controller.engine!.textureRegistry())
+      let vtBridge = VideoToolboxBridge(textureRegistry: controller.engine.textureRegistry)
       let avAudio = AVAudioBridge()
       let memObserver = MemoryWarningObserver { level in
         DispatchQueue.main.async {
