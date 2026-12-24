@@ -121,6 +121,7 @@ void main() {
 
     testWidgets('context toolbar keeps exact 64px height across all selection types', (tester) async {
       final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
       await tester.pumpWidget(
         ProviderScope(
           overrides: [engineBridgeProvider.overrideWithValue(bridge)],
