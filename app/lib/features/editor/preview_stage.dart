@@ -208,13 +208,42 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                           fit: StackFit.expand,
                           children: [
                             _CanvasBackdrop(bg: snap.canvasBackground),
-                            if (snap.previewTextureId != null)
-                              Texture(textureId: snap.previewTextureId!)
-                            else
-                              _PreviewPlaceholder(
-                                clip: selected,
-                                holdOriginal: holdOriginal,
-                              ),
+                            Builder(
+                              builder: (_) {
+                                TimelineClip? activeVideo;
+                                for (final c in snap.clips) {
+                                  if (c.kind != ClipKind.video || c.mediaRef.isEmpty) continue;
+                                  if (snap.playheadUs >= c.timelineStartUs &&
+                                      snap.playheadUs < c.timelineEndUs) {
+                                    if (activeVideo == null || c.trackKind == TrackKind.overlay) {
+                                      activeVideo = c;
+                                    }
+                                  }
+                                }
+                                if (snap.previewTextureId != null && activeVideo != null) {
+                                  return Transform.translate(
+                                    offset: Offset(activeVideo.transform.x, activeVideo.transform.y),
+                                    child: Transform.rotate(
+                                      angle: activeVideo.transform.rotationDeg * math.pi / 180,
+                                      child: Transform.scale(
+                                        scaleX: activeVideo.transform.scale *
+                                            (activeVideo.transform.mirrorX ? -1 : 1),
+                                        scaleY: activeVideo.transform.scale *
+                                            (activeVideo.transform.flipY ? -1 : 1),
+                                        child: Opacity(
+                                          opacity: activeVideo.transform.opacity.clamp(0.0, 1.0),
+                                          child: Texture(textureId: snap.previewTextureId!),
+                                        ),
+                                      ),
+                                    ),
+                                  );
+                                }
+                                return _PreviewPlaceholder(
+                                  clip: selected,
+                                  holdOriginal: holdOriginal,
+                                );
+                              },
+                            ),
                             // Mask dark outside scrim + contour guide
                             if (showMaskOverlay)
                               CustomPaint(

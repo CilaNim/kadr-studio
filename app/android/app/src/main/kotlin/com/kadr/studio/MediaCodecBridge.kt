@@ -1,29 +1,44 @@
 package com.kadr.studio
 
+import android.content.Context
 import android.graphics.SurfaceTexture
+import android.media.AudioAttributes
 import android.media.MediaCodec
 import android.media.MediaCodecInfo
 import android.media.MediaCodecList
 import android.media.MediaExtractor
 import android.media.MediaFormat
+import android.media.MediaMetadataRetriever
 import android.media.MediaMuxer
+import android.media.MediaPlayer
+import android.media.PlaybackParams
+import android.net.Uri
 import android.os.Build
+import android.util.Log
 import android.view.Surface
 import io.flutter.embedding.engine.renderer.FlutterRenderer
 import io.flutter.view.TextureRegistry
 import java.io.File
+import java.io.FileOutputStream
 import java.nio.ByteBuffer
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Hardware H.264 / H.265 decode and encode bridge backed by Android MediaCodec
- * and Flutter SurfaceTexture for zero-copy preview presentation.
+ * Hardware H.264 / H.265 decode, preview playback, and encode bridge backed by
+ * Android MediaCodec / MediaPlayer and Flutter SurfaceTexture for zero-copy preview.
  */
-class MediaCodecBridge(private val renderer: FlutterRenderer) {
+class MediaCodecBridge(
+    private val context: Context,
+    private val renderer: FlutterRenderer,
+) {
     private var textureEntry: TextureRegistry.SurfaceTextureEntry? = null
     private var previewSurface: Surface? = null
     private var activeDecoder: MediaCodec? = null
     private var activeEncoder: MediaCodec? = null
+    private var videoPlayer: MediaPlayer? = null
+    private var currentVideoPath: String? = null
+    private var videoPrepared = false
     private val cancelRequested = AtomicBoolean(false)
 
     fun createPreviewSurfaceTexture(): Long {
@@ -37,10 +52,258 @@ class MediaCodecBridge(private val renderer: FlutterRenderer) {
     fun getPreviewSurfaceTexture(): SurfaceTexture? = textureEntry?.surfaceTexture()
 
     fun releasePreviewSurfaceTexture() {
+        releaseVideoPlayer()
         previewSurface?.release()
         previewSurface = null
         textureEntry?.release()
         textureEntry = null
+    }
+
+    /**
+     * Copies `content://` URIs into `cacheDir/kadr_media` so native decoders and Rust
+     * (`std::fs`) can open them directly, and probes duration and dimensions.
+     */
+    fun importAndProbeMedia(uriString: String): Map<String, Any> {
+        val localFile = resolveToCacheFile(uriString)
+        var durationUs = 0L
+        var width = 0
+        var height = 0
+
+        val retriever = MediaMetadataRetriever()
+        try {
+            retriever.setDataSource(localFile.absolutePath)
+            val durMs = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)
+                ?.toLongOrNull() ?: 0L
+            durationUs = durMs * 1000L
+            width = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)
+                ?.toIntOrNull() ?: 0
+            height = retriever
+                .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
+                ?.toIntOrNull() ?: 0
+        } catch (e: Exception) {
+            Log.e("KadrMedia", "MediaMetadataRetriever failed for ${localFile.absolutePath}: ${e.message}", e)
+        } finally {
+            runCatching { retriever.release() }
+        }
+
+        return mapOf(
+            "path" to localFile.absolutePath,
+            "duration_us" to durationUs,
+            "width" to width,
+            "height" to height,
+        )
+    }
+
+    private fun resolveToCacheFile(uriString: String): File {
+        if (!uriString.startsWith("content://")) {
+            val cleaned = uriString.removePrefix("file://")
+            return File(cleaned)
+        }
+        val cacheDir = File(context.cacheDir, "kadr_media").apply { mkdirs() }
+        val uri = Uri.parse(uriString)
+        val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
+        val ext = when {
+            mime == null -> "mp4"
+            mime.contains("mp3") || mime.contains("mpeg") -> "mp3"
+            mime.contains("wav") -> "wav"
+            mime.contains("m4a") || mime.contains("mp4a") -> "m4a"
+            mime.contains("aac") -> "aac"
+            mime.contains("flac") -> "flac"
+            mime.contains("ogg") -> "ogg"
+            mime.contains("webm") -> "webm"
+            mime.contains("quicktime") -> "mov"
+            mime.contains("jpeg") || mime.contains("jpg") -> "jpg"
+            mime.contains("png") -> "png"
+            else -> "mp4"
+        }
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(uriString.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        val target = File(cacheDir, "$hash.$ext")
+        if (target.exists() && target.length() > 0L) {
+            return target
+        }
+        try {
+            val input = context.contentResolver.openInputStream(uri)
+                ?: throw IllegalStateException("ContentResolver returned null InputStream for $uriString")
+            input.use { src ->
+                FileOutputStream(target).use { dst ->
+                    src.copyTo(dst)
+                }
+            }
+        } catch (e: Exception) {
+            Log.e("KadrMedia", "Failed to copy content URI $uriString to cache: ${e.message}", e)
+            runCatching { target.delete() }
+        }
+        return target
+    }
+
+    /**
+     * Loads and renders a video file directly onto Flutter's preview SurfaceTexture.
+     */
+    fun loadVideo(
+        path: String,
+        positionMs: Int,
+        speed: Float,
+        volume: Float,
+        muted: Boolean,
+        playing: Boolean,
+    ): Boolean {
+        val surface = previewSurface
+        if (surface == null) {
+            Log.e("KadrMedia", "loadVideo skipped: previewSurface is null")
+            return false
+        }
+        val resolvedPath = if (path.startsWith("content://")) {
+            resolveToCacheFile(path).absolutePath
+        } else {
+            path.removePrefix("file://")
+        }
+        val targetVol = if (muted) 0f else volume.coerceIn(0f, 1f)
+        val targetSpeed = speed.coerceIn(0.1f, 8.0f)
+
+        if (videoPrepared && currentVideoPath == resolvedPath && videoPlayer != null) {
+            val mp = videoPlayer!!
+            runCatching {
+                mp.setVolume(targetVol, targetVol)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val params = mp.playbackParams
+                    if (kotlin.math.abs(params.speed - targetSpeed) > 0.02f) {
+                        params.speed = targetSpeed
+                        mp.playbackParams = params
+                    }
+                }
+                val driftMs = kotlin.math.abs(mp.currentPosition - positionMs)
+                if (driftMs > 180) {
+                    seekInternal(mp, positionMs)
+                }
+                if (playing && !mp.isPlaying) {
+                    mp.start()
+                } else if (!playing && mp.isPlaying) {
+                    mp.pause()
+                }
+            }.onFailure { e ->
+                Log.e("KadrMedia", "Failed to update active video player: ${e.message}", e)
+                return false
+            }
+            return true
+        }
+
+        releaseVideoPlayer()
+        return try {
+            val mp = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                        .build()
+                )
+                setSurface(surface)
+                setDataSource(resolvedPath)
+                prepare()
+                setVolume(targetVol, targetVol)
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    val params = PlaybackParams().setSpeed(targetSpeed)
+                    playbackParams = params
+                }
+                seekInternal(this, positionMs)
+                if (playing) {
+                    start()
+                } else {
+                    pause()
+                }
+            }
+            videoPlayer = mp
+            currentVideoPath = resolvedPath
+            videoPrepared = true
+            true
+        } catch (e: Exception) {
+            Log.e("KadrMedia", "Failed to prepare video player for $resolvedPath: ${e.message}", e)
+            releaseVideoPlayer()
+            false
+        }
+    }
+
+    fun seekVideo(positionMs: Int) {
+        val mp = videoPlayer ?: return
+        if (!videoPrepared) return
+        runCatching {
+            seekInternal(mp, positionMs)
+        }.onFailure { e ->
+            Log.e("KadrMedia", "seekVideo failed ($positionMs ms): ${e.message}", e)
+        }
+    }
+
+    fun playVideo(positionMs: Int, speed: Float, volume: Float, muted: Boolean) {
+        val mp = videoPlayer ?: return
+        if (!videoPrepared) return
+        val targetVol = if (muted) 0f else volume.coerceIn(0f, 1f)
+        val targetSpeed = speed.coerceIn(0.1f, 8.0f)
+        runCatching {
+            mp.setVolume(targetVol, targetVol)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                mp.playbackParams = mp.playbackParams.setSpeed(targetSpeed)
+            }
+            if (kotlin.math.abs(mp.currentPosition - positionMs) > 180) {
+                seekInternal(mp, positionMs)
+            }
+            if (!mp.isPlaying) {
+                mp.start()
+            }
+        }.onFailure { e ->
+            Log.e("KadrMedia", "playVideo failed: ${e.message}", e)
+        }
+    }
+
+    fun pauseVideo() {
+        val mp = videoPlayer ?: return
+        if (!videoPrepared) return
+        runCatching {
+            if (mp.isPlaying) {
+                mp.pause()
+            }
+        }.onFailure { e ->
+            Log.e("KadrMedia", "pauseVideo failed: ${e.message}", e)
+        }
+    }
+
+    fun setVideoParams(speed: Float, volume: Float, muted: Boolean) {
+        val mp = videoPlayer ?: return
+        if (!videoPrepared) return
+        val targetVol = if (muted) 0f else volume.coerceIn(0f, 1f)
+        val targetSpeed = speed.coerceIn(0.1f, 8.0f)
+        runCatching {
+            mp.setVolume(targetVol, targetVol)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                val wasPlaying = mp.isPlaying
+                mp.playbackParams = mp.playbackParams.setSpeed(targetSpeed)
+                if (!wasPlaying && mp.isPlaying) {
+                    mp.pause()
+                }
+            }
+        }.onFailure { e ->
+            Log.e("KadrMedia", "setVideoParams failed: ${e.message}", e)
+        }
+    }
+
+    private fun seekInternal(mp: MediaPlayer, positionMs: Int) {
+        val safeMs = maxOf(0, positionMs)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            mp.seekTo(safeMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+        } else {
+            mp.seekTo(safeMs)
+        }
+    }
+
+    private fun releaseVideoPlayer() {
+        videoPrepared = false
+        currentVideoPath = null
+        runCatching { videoPlayer?.stop() }
+        runCatching { videoPlayer?.release() }
+        videoPlayer = null
     }
 
     fun supportedHardwareCodecs(): Map<String, Boolean> {

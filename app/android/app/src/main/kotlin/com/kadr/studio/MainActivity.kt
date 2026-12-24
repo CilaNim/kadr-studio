@@ -18,7 +18,7 @@ class MainActivity : FlutterActivity() {
         val messenger = flutterEngine.dartExecutor.binaryMessenger
 
         engineChannel = MethodChannel(messenger, "kadr/engine")
-        mediaCodecBridge = MediaCodecBridge(flutterEngine.renderer)
+        mediaCodecBridge = MediaCodecBridge(this, flutterEngine.renderer)
         audioBridge = OboeAudioBridge(this)
         memoryTrimListener = MemoryTrimListener { level ->
             runOnUiThread {
@@ -50,6 +50,51 @@ class MainActivity : FlutterActivity() {
                     mediaCodecBridge.releasePreviewSurfaceTexture()
                     result.success(null)
                 }
+                "importAndProbe" -> {
+                    val uri = call.argument<String>("uri")
+                    if (uri.isNullOrBlank()) {
+                        result.error("INVALID_URI", "URI is empty", null)
+                    } else {
+                        Thread {
+                            val probed = mediaCodecBridge.importAndProbeMedia(uri)
+                            runOnUiThread { result.success(probed) }
+                        }.start()
+                    }
+                }
+                "loadVideo" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val posMs = call.argument<Number>("position_ms")?.toInt() ?: 0
+                    val speed = call.argument<Number>("speed")?.toFloat() ?: 1.0f
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1.0f
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    val playing = call.argument<Boolean>("playing") ?: false
+                    val ok = mediaCodecBridge.loadVideo(path, posMs, speed, volume, muted, playing)
+                    result.success(ok)
+                }
+                "seekVideo" -> {
+                    val posMs = call.argument<Number>("position_ms")?.toInt() ?: 0
+                    mediaCodecBridge.seekVideo(posMs)
+                    result.success(null)
+                }
+                "playVideo" -> {
+                    val posMs = call.argument<Number>("position_ms")?.toInt() ?: 0
+                    val speed = call.argument<Number>("speed")?.toFloat() ?: 1.0f
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1.0f
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    mediaCodecBridge.playVideo(posMs, speed, volume, muted)
+                    result.success(null)
+                }
+                "pauseVideo" -> {
+                    mediaCodecBridge.pauseVideo()
+                    result.success(null)
+                }
+                "setVideoParams" -> {
+                    val speed = call.argument<Number>("speed")?.toFloat() ?: 1.0f
+                    val volume = call.argument<Number>("volume")?.toFloat() ?: 1.0f
+                    val muted = call.argument<Boolean>("muted") ?: false
+                    mediaCodecBridge.setVideoParams(speed, volume, muted)
+                    result.success(null)
+                }
                 else -> result.notImplemented()
             }
         }
@@ -63,6 +108,17 @@ class MainActivity : FlutterActivity() {
                 "stopVoiceover" -> {
                     val path = audioBridge.stopVoiceoverRecording()
                     result.success(path)
+                }
+                "syncAudioTracks" -> {
+                    @Suppress("UNCHECKED_CAST")
+                    val tracks = call.argument<List<Map<String, Any>>>("tracks") ?: emptyList()
+                    val playing = call.argument<Boolean>("playing") ?: false
+                    audioBridge.syncAudioTracks(tracks, playing)
+                    result.success(null)
+                }
+                "pauseAllAudio" -> {
+                    audioBridge.pauseAllAudio()
+                    result.success(null)
                 }
                 else -> result.notImplemented()
             }

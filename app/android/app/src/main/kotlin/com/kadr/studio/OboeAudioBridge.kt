@@ -6,17 +6,23 @@ import android.media.AudioAttributes
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaPlayer
 import android.media.MediaRecorder
+import android.media.PlaybackParams
+import android.net.Uri
+import android.os.Build
+import android.util.Log
 import java.io.File
 import java.io.FileOutputStream
 import java.io.RandomAccessFile
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
- * Low-latency 48 kHz stereo float audio bridge and voiceover WAV recorder.
- * Provides direct playback buffer configuration compatible with Oboe JNI streams.
+ * Low-latency 48 kHz stereo float audio bridge, multi-track playback synchronizer,
+ * and voiceover WAV recorder.
  */
 class OboeAudioBridge(private val context: Context) {
     private val sampleRate = 48_000
@@ -25,6 +31,145 @@ class OboeAudioBridge(private val context: Context) {
     private var audioRecord: AudioRecord? = null
     private var recordThread: Thread? = null
     private var currentVoiceoverFile: File? = null
+    private val activePlayers = mutableMapOf<String, MediaPlayer>()
+    private val playerPaths = mutableMapOf<String, String>()
+
+    fun syncAudioTracks(tracks: List<Map<String, Any>>, playing: Boolean) {
+        val activeIds = mutableSetOf<String>()
+        for (entry in tracks) {
+            val id = entry["id"] as? String ?: continue
+            val rawPath = entry["path"] as? String ?: continue
+            if (rawPath.isBlank()) continue
+            val resolvedPath = resolveToCachePath(rawPath)
+            val positionMs = ((entry["position_ms"] as? Number)?.toInt() ?: 0).coerceAtLeast(0)
+            val volume = ((entry["volume"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0f, 1f)
+            val muted = entry["muted"] as? Boolean ?: false
+            val speed = ((entry["speed"] as? Number)?.toFloat() ?: 1.0f).coerceIn(0.1f, 8.0f)
+            val targetVol = if (muted) 0f else volume
+
+            activeIds.add(id)
+            var player = activePlayers[id]
+            if (player == null || playerPaths[id] != resolvedPath) {
+                releaseSinglePlayer(id)
+                player = try {
+                    MediaPlayer().apply {
+                        setAudioAttributes(
+                            AudioAttributes.Builder()
+                                .setUsage(AudioAttributes.USAGE_MEDIA)
+                                .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                                .build()
+                        )
+                        setDataSource(resolvedPath)
+                        prepare()
+                        setVolume(targetVol, targetVol)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                            playbackParams = PlaybackParams().setSpeed(speed)
+                        }
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            seekTo(positionMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                        } else {
+                            seekTo(positionMs)
+                        }
+                    }
+                } catch (e: Exception) {
+                    Log.e("KadrAudio", "Failed to prepare audio track $id ($resolvedPath): ${e.message}", e)
+                    null
+                }
+                if (player != null) {
+                    activePlayers[id] = player
+                    playerPaths[id] = resolvedPath
+                }
+            }
+
+            if (player != null) {
+                runCatching {
+                    player.setVolume(targetVol, targetVol)
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                        val wasPlaying = player.isPlaying
+                        val params = player.playbackParams
+                        if (kotlin.math.abs(params.speed - speed) > 0.02f) {
+                            player.playbackParams = params.setSpeed(speed)
+                            if (!wasPlaying && player.isPlaying) {
+                                player.pause()
+                            }
+                        }
+                    }
+                    if (kotlin.math.abs(player.currentPosition - positionMs) > 200) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                            player.seekTo(positionMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+                        } else {
+                            player.seekTo(positionMs)
+                        }
+                    }
+                    if (playing && !player.isPlaying) {
+                        player.start()
+                    } else if (!playing && player.isPlaying) {
+                        player.pause()
+                    }
+                }.onFailure { e ->
+                    Log.e("KadrAudio", "Failed to sync audio track $id: ${e.message}", e)
+                }
+            }
+        }
+
+        val staleIds = activePlayers.keys.filter { it !in activeIds }
+        for (staleId in staleIds) {
+            releaseSinglePlayer(staleId)
+        }
+    }
+
+    fun pauseAllAudio() {
+        for ((id, player) in activePlayers) {
+            runCatching {
+                if (player.isPlaying) player.pause()
+            }.onFailure { e ->
+                Log.e("KadrAudio", "Failed to pause audio track $id: ${e.message}", e)
+            }
+        }
+    }
+
+    private fun releaseSinglePlayer(id: String) {
+        val player = activePlayers.remove(id)
+        playerPaths.remove(id)
+        if (player != null) {
+            runCatching { player.stop() }
+            runCatching { player.release() }
+        }
+    }
+
+    private fun releaseAllAudio() {
+        val ids = activePlayers.keys.toList()
+        for (id in ids) {
+            releaseSinglePlayer(id)
+        }
+    }
+
+    private fun resolveToCachePath(uriString: String): String {
+        if (!uriString.startsWith("content://")) {
+            return uriString.removePrefix("file://")
+        }
+        val cacheDir = File(context.cacheDir, "kadr_media").apply { mkdirs() }
+        val hash = MessageDigest.getInstance("SHA-256")
+            .digest(uriString.toByteArray())
+            .joinToString("") { "%02x".format(it) }
+            .take(16)
+        val existing = cacheDir.listFiles()?.firstOrNull { it.name.startsWith(hash) && it.length() > 0L }
+        if (existing != null) return existing.absolutePath
+        val target = File(cacheDir, "$hash.m4a")
+        return try {
+            val input = context.contentResolver.openInputStream(Uri.parse(uriString))
+                ?: return uriString
+            input.use { src ->
+                FileOutputStream(target).use { dst ->
+                    src.copyTo(dst)
+                }
+            }
+            target.absolutePath
+        } catch (e: Exception) {
+            Log.e("KadrAudio", "Failed to copy audio URI $uriString: ${e.message}", e)
+            uriString
+        }
+    }
 
     fun openOutputStream(): AudioTrack {
         releaseOutputStream()
@@ -153,6 +298,7 @@ class OboeAudioBridge(private val context: Context) {
 
     fun release() {
         stopVoiceoverRecording()
+        releaseAllAudio()
         releaseOutputStream()
     }
 }

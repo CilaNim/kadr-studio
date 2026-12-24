@@ -31,6 +31,10 @@ class KadrEngineBridge {
   final List<List<TimelineClip>> _redoStack = [];
   final Map<String, Timer> _downloadTimers = {};
   Timer? _playbackTimer;
+  final Stopwatch _clockStopwatch = Stopwatch();
+  int _clockStartUs = 0;
+  String? _lastSyncedVideoId;
+  String? _lastSyncedVideoPath;
   Timer? _exportTimer;
   Timer? _countdownTimer;
   Timer? _whisperTimer;
@@ -305,36 +309,158 @@ class KadrEngineBridge {
     await _dispatchNative('canvas_set_bg', bg.toJson());
   }
 
+  Future<void> _syncNativePlayback(
+    int playheadUs, {
+    required bool playing,
+    required bool forceSeek,
+  }) async {
+    // Choose topmost active video clip at playhead (overlay video overrides main track).
+    TimelineClip? activeVideo;
+    for (final c in _snapshot.clips) {
+      if (c.kind != ClipKind.video || c.mediaRef.isEmpty) continue;
+      if (playheadUs >= c.timelineStartUs && playheadUs < c.timelineEndUs) {
+        if (activeVideo == null || c.trackKind == TrackKind.overlay) {
+          activeVideo = c;
+        }
+      }
+    }
+
+    if (activeVideo != null) {
+      final localOutUs = (playheadUs - activeVideo.timelineStartUs).clamp(0, activeVideo.outputDurationUs);
+      final srcUs = activeVideo.sourceInUs + (localOutUs * activeVideo.speed.rate).round();
+      final posMs = (srcUs / 1000).round();
+      final speed = activeVideo.speed.rate.clamp(0.1, 8.0);
+      final vol = activeVideo.audio.volume.clamp(0.0, 1.0);
+      final muted = activeVideo.audio.muted;
+
+      try {
+        if (activeVideo.id != _lastSyncedVideoId || activeVideo.mediaRef != _lastSyncedVideoPath) {
+          _lastSyncedVideoId = activeVideo.id;
+          _lastSyncedVideoPath = activeVideo.mediaRef;
+          await _mediaChannel.invokeMethod<bool>('loadVideo', {
+            'path': activeVideo.mediaRef,
+            'position_ms': posMs,
+            'speed': speed,
+            'volume': vol,
+            'muted': muted,
+            'playing': playing,
+          });
+        } else if (playing) {
+          if (forceSeek) {
+            await _mediaChannel.invokeMethod<void>('playVideo', {
+              'position_ms': posMs,
+              'speed': speed,
+              'volume': vol,
+              'muted': muted,
+            });
+          } else {
+            await _mediaChannel.invokeMethod<void>('setVideoParams', {
+              'speed': speed,
+              'volume': vol,
+              'muted': muted,
+            });
+          }
+        } else {
+          await _mediaChannel.invokeMethod<void>('pauseVideo');
+          if (forceSeek) {
+            await _mediaChannel.invokeMethod<void>('seekVideo', {'position_ms': posMs});
+          }
+        }
+      } on MissingPluginException {
+        // Headless / widget test environment.
+      } on PlatformException catch (e) {
+        debugPrint('kadr/media_codec sync failed: ${e.message}');
+      }
+    } else {
+      try {
+        await _mediaChannel.invokeMethod<void>('pauseVideo');
+      } on MissingPluginException {
+        // Headless / widget test environment.
+      }
+    }
+
+    // Sync all active audio & voiceover tracks overlapping playhead.
+    final activeTracks = <Map<String, Object?>>[];
+    for (final c in _snapshot.clips) {
+      if ((c.kind != ClipKind.audio && c.kind != ClipKind.voiceover) || c.mediaRef.isEmpty) {
+        continue;
+      }
+      if (playheadUs >= c.timelineStartUs && playheadUs < c.timelineEndUs) {
+        final localOutUs = (playheadUs - c.timelineStartUs).clamp(0, c.outputDurationUs);
+        final srcUs = c.sourceInUs + (localOutUs * c.speed.rate).round();
+        activeTracks.add({
+          'id': c.id,
+          'path': c.mediaRef,
+          'position_ms': (srcUs / 1000).round(),
+          'volume': c.audio.volume.clamp(0.0, 1.0),
+          'muted': c.audio.muted,
+          'speed': c.speed.rate.clamp(0.1, 8.0),
+        });
+      }
+    }
+
+    try {
+      if (!playing && activeTracks.isEmpty) {
+        await _audioChannel.invokeMethod<void>('pauseAllAudio');
+      } else {
+        await _audioChannel.invokeMethod<void>('syncAudioTracks', {
+          'tracks': activeTracks,
+          'playing': playing,
+        });
+      }
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } on PlatformException catch (e) {
+      debugPrint('kadr/audio sync failed: ${e.message}');
+    }
+  }
+
   void seekTo(int timeUs) {
     final maxDur = math.max(0, _snapshot.totalDurationUs);
     final clamped = timeUs.clamp(0, maxDur).toInt();
+    if (_snapshot.isPlaying) {
+      _clockStartUs = clamped;
+      _clockStopwatch
+        ..reset()
+        ..start();
+    }
     _emit(_snapshot.copyWith(playheadUs: clamped));
+    _syncNativePlayback(clamped, playing: _snapshot.isPlaying, forceSeek: true);
     _dispatchNative('timeline_seek', {'time_us': clamped});
   }
 
   void togglePlayback() {
     if (_snapshot.isPlaying) {
       _playbackTimer?.cancel();
+      _clockStopwatch.stop();
       _emit(_snapshot.copyWith(isPlaying: false));
+      _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: false);
       _dispatchNative('playback_pause');
       return;
     }
-    _emit(_snapshot.copyWith(isPlaying: true));
-    _dispatchNative('playback_play', {'from_us': _snapshot.playheadUs});
-    final stepUs = (1000000 / math.max(1, _snapshot.fps)).round();
+    if (_snapshot.totalDurationUs <= 0) return;
+    _clockStartUs = _snapshot.playheadUs >= _snapshot.totalDurationUs ? 0 : _snapshot.playheadUs;
+    _clockStopwatch
+      ..reset()
+      ..start();
+    _emit(_snapshot.copyWith(playheadUs: _clockStartUs, isPlaying: true));
+    _syncNativePlayback(_clockStartUs, playing: true, forceSeek: true);
+    _dispatchNative('playback_play', {'from_us': _clockStartUs});
+
     _playbackTimer?.cancel();
-    _playbackTimer = Timer.periodic(
-      Duration(milliseconds: math.max(16, (1000 / math.max(1, _snapshot.fps)).round())),
-      (_) {
-        final next = _snapshot.playheadUs + stepUs;
-        if (next >= _snapshot.totalDurationUs) {
-          _playbackTimer?.cancel();
-          _emit(_snapshot.copyWith(playheadUs: 0, isPlaying: false));
-        } else {
-          _emit(_snapshot.copyWith(playheadUs: next));
-        }
-      },
-    );
+    _playbackTimer = Timer.periodic(const Duration(milliseconds: 16), (_) {
+      final elapsedUs = _clockStopwatch.elapsedMicroseconds;
+      final next = _clockStartUs + elapsedUs;
+      if (next >= _snapshot.totalDurationUs) {
+        _playbackTimer?.cancel();
+        _clockStopwatch.stop();
+        _emit(_snapshot.copyWith(playheadUs: 0, isPlaying: false));
+        _syncNativePlayback(0, playing: false, forceSeek: true);
+      } else {
+        _emit(_snapshot.copyWith(playheadUs: next));
+        _syncNativePlayback(next, playing: true, forceSeek: false);
+      }
+    });
   }
 
   void setBeatSnapEnabled(bool enabled) {
@@ -378,6 +504,27 @@ class KadrEngineBridge {
     int durationUs = 4000000,
     TextStyleConfig? textStyle,
   }) async {
+    var resolvedPath = mediaRef;
+    var resolvedDurationUs = durationUs;
+    if (mediaRef.isNotEmpty) {
+      try {
+        final probed = await _mediaChannel.invokeMethod<Map<Object?, Object?>>(
+          'importAndProbe',
+          {'uri': mediaRef},
+        );
+        if (probed != null) {
+          final p = probed['path'] as String?;
+          final d = (probed['duration_us'] as num?)?.toInt() ?? 0;
+          if (p != null && p.isNotEmpty) resolvedPath = p;
+          if (d > 0) resolvedDurationUs = d;
+        }
+      } on MissingPluginException {
+        // Headless / widget test environment.
+      } on PlatformException catch (e) {
+        debugPrint('importAndProbe failed for $mediaRef: ${e.message}');
+      }
+    }
+
     _pushUndoPoint();
     final startUs = trackKind == TrackKind.main
         ? _snapshot.mainClips.fold<int>(0, (acc, c) => math.max(acc, c.timelineEndUs))
@@ -387,10 +534,10 @@ class KadrEngineBridge {
       trackKind: trackKind,
       kind: kind,
       label: label,
-      mediaRef: mediaRef,
+      mediaRef: resolvedPath,
       timelineStartUs: startUs,
       sourceInUs: 0,
-      sourceOutUs: durationUs,
+      sourceOutUs: resolvedDurationUs,
       textStyle: textStyle ?? const TextStyleConfig(),
       waveformPeaks: kind == ClipKind.audio || kind == ClipKind.voiceover
           ? _buildSeedWaveform(96)
@@ -399,13 +546,16 @@ class KadrEngineBridge {
     final next = [..._snapshot.clips, clip];
     if (trackKind == TrackKind.main) _rippleMainTrack(next);
     _emit(_snapshot.copyWith(clips: next, selectedClipId: clip.id));
+    if (resolvedPath.isNotEmpty) {
+      await _syncNativePlayback(_snapshot.playheadUs, playing: _snapshot.isPlaying, forceSeek: true);
+    }
     await _dispatchNative('timeline_add_clip', {
       'id': clip.id,
       'track_kind': trackKind.name,
       'kind': kind.name,
-      'media_ref': mediaRef,
+      'media_ref': resolvedPath,
       'start_us': clip.timelineStartUs,
-      'duration_us': durationUs,
+      'duration_us': resolvedDurationUs,
     });
   }
 
@@ -500,6 +650,7 @@ class KadrEngineBridge {
     final next = _snapshot.clips.where((c) => c.id != clip.id).toList();
     if (clip.trackKind == TrackKind.main) _rippleMainTrack(next);
     _emit(_snapshot.copyWith(clips: next, clearSelection: true));
+    await _syncNativePlayback(_snapshot.playheadUs, playing: _snapshot.isPlaying, forceSeek: true);
     await _dispatchNative('timeline_delete_clip', {'clip_id': clip.id});
   }
 
@@ -633,6 +784,7 @@ class KadrEngineBridge {
 
   Future<void> setSpeed(String clipId, SpeedConfig speed) async {
     _updateClip(clipId, (c) => c.copyWith(speed: speed));
+    await _syncNativePlayback(_snapshot.playheadUs, playing: _snapshot.isPlaying, forceSeek: false);
     await _dispatchNative('timeline_set_speed', {
       'clip_id': clipId,
       'speed': speed.toJson(),
@@ -667,6 +819,7 @@ class KadrEngineBridge {
 
   Future<void> setAudioConfig(String clipId, AudioClipConfig audio) async {
     _updateClip(clipId, (c) => c.copyWith(audio: audio));
+    await _syncNativePlayback(_snapshot.playheadUs, playing: _snapshot.isPlaying, forceSeek: false);
     await _dispatchNative('audio_set_config', {
       'clip_id': clipId,
       'audio': audio.toJson(),
@@ -1153,6 +1306,7 @@ class KadrEngineBridge {
 
   void dispose() {
     _playbackTimer?.cancel();
+    _clockStopwatch.stop();
     _exportTimer?.cancel();
     _countdownTimer?.cancel();
     _whisperTimer?.cancel();

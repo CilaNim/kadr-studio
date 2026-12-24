@@ -7,6 +7,8 @@ final class AVAudioBridge {
   private let playerNode = AVAudioPlayerNode()
   private var recorder: AVAudioRecorder?
   private var voiceoverURL: URL?
+  private var activePlayers: [String: AVPlayer] = [:]
+  private var playerPaths: [String: String] = [:]
 
   init() {
     engine.attach(playerNode)
@@ -73,7 +75,63 @@ final class AVAudioBridge {
     return voiceoverURL?.path
   }
 
+  func syncAudioTracks(tracks: [[String: Any]], playing: Bool) {
+    configureSession(forRecording: false)
+    var activeIds = Set<String>()
+    for entry in tracks {
+      guard let id = entry["id"] as? String,
+            let rawPath = entry["path"] as? String,
+            !rawPath.isEmpty else { continue }
+      let url = rawPath.hasPrefix("file://")
+        ? (URL(string: rawPath) ?? URL(fileURLWithPath: String(rawPath.dropFirst(7))))
+        : URL(fileURLWithPath: rawPath)
+      let posMs = max(0, (entry["position_ms"] as? NSNumber)?.intValue ?? 0)
+      let vol = min(max((entry["volume"] as? NSNumber)?.floatValue ?? 1.0, 0.0), 1.0)
+      let muted = (entry["muted"] as? Bool) ?? false
+      let speed = min(max((entry["speed"] as? NSNumber)?.floatValue ?? 1.0, 0.1), 8.0)
+      let targetVol: Float = muted ? 0.0 : vol
+
+      activeIds.insert(id)
+      let player: AVPlayer
+      if let existing = activePlayers[id], playerPaths[id] == url.path {
+        player = existing
+      } else {
+        activePlayers[id]?.pause()
+        let created = AVPlayer(url: url)
+        created.actionAtItemEnd = .pause
+        activePlayers[id] = created
+        playerPaths[id] = url.path
+        player = created
+      }
+
+      player.volume = targetVol
+      let currentMs = Int(CMTimeGetSeconds(player.currentTime()) * 1000.0)
+      if abs(currentMs - posMs) > 200 {
+        let target = CMTime(seconds: Double(posMs) / 1000.0, preferredTimescale: 1000)
+        player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)
+      }
+      if playing {
+        player.playImmediately(atRate: speed)
+      } else {
+        player.pause()
+      }
+    }
+
+    for staleId in activePlayers.keys where !activeIds.contains(staleId) {
+      activePlayers[staleId]?.pause()
+      activePlayers.removeValue(forKey: staleId)
+      playerPaths.removeValue(forKey: staleId)
+    }
+  }
+
+  func pauseAllAudio() {
+    for player in activePlayers.values {
+      player.pause()
+    }
+  }
+
   deinit {
+    pauseAllAudio()
     recorder?.stop()
     playerNode.stop()
     engine.stop()
