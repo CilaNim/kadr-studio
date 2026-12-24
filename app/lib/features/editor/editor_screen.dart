@@ -56,12 +56,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
 
     await showModalBottomSheet<void>(
       context: context,
+      isScrollControlled: true,
       builder: (ctx) {
         return Consumer(
           builder: (ctx, sheetRef, _) {
             final snap = sheetRef.watch(currentSnapshotProvider);
             return SafeArea(
-              child: Padding(
+              child: SingleChildScrollView(
                 padding: const EdgeInsets.all(16),
                 child: Column(
                   mainAxisSize: MainAxisSize.min,

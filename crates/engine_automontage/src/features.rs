@@ -575,7 +575,9 @@ pub fn extract_video_segments(
 
         let shot_slice = &analyzed[start_idx..end_idx];
         let span_us = shot_out_us - shot_in_us;
-        let num_chunks = span_us.div_ceil(MAX_SEGMENT_WINDOW_US).max(1);
+        let num_chunks = (span_us.max(1) as u64)
+            .div_ceil(MAX_SEGMENT_WINDOW_US.max(1) as u64)
+            .max(1) as i64;
         let chunk_dur_us = span_us / num_chunks;
 
         for c in 0..num_chunks {

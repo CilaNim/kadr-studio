@@ -286,7 +286,7 @@ void main() {
       expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.0);
 
       // Mutate inside edit session then Cancel -> rolled back, no undo step
-      await bridge.setColorGrade(
+      bridge.setColorGrade(
         clipId,
         const ColorGrade(adjust: ColorAdjust(exposure: 0.5)),
       );
@@ -300,18 +300,20 @@ void main() {
 
       // Start new session, make two edits, Done -> single undo step
       bridge.beginEditSession();
-      await bridge.setColorGrade(
+      bridge.setColorGrade(
         clipId,
         const ColorGrade(adjust: ColorAdjust(exposure: 0.3)),
       );
-      await bridge.setColorGrade(
+      bridge.setColorGrade(
         clipId,
         const ColorGrade(adjust: ColorAdjust(exposure: 0.7)),
       );
       bridge.commitEditSession();
+      await tester.pump();
       expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.7);
       expect(bridge.snapshot.canUndo, true);
-      await bridge.undo();
+      bridge.undo();
+      await tester.pump();
       expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.0);
     });
 
@@ -350,7 +352,7 @@ void main() {
       );
       await tester.pumpAndSettle();
       await tester.tap(find.text('Собрать ролик'));
-      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump(const Duration(milliseconds: 600));
       await tester.pumpAndSettle();
 
       expect(bridge.snapshot.autoMontageProgress.completed, true);
@@ -358,13 +360,14 @@ void main() {
       expect(bridge.snapshot.mainClips.length, greaterThan(0));
 
       await tester.tap(find.text('Другой вариант (Re-roll)'));
-      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pump(const Duration(milliseconds: 600));
       await tester.pumpAndSettle();
       expect(bridge.snapshot.autoMontageProgress.lastSeed, firstSeed + 1);
 
       // Single Undo rolls back the rerolled montage, second Undo back to initial clips
-      await bridge.undo();
-      await bridge.undo();
+      bridge.undo();
+      bridge.undo();
+      await tester.pump();
       expect(bridge.snapshot.mainClips.length, initialCount);
     });
   });

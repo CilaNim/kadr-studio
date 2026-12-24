@@ -1606,8 +1606,6 @@ class KadrEngineBridge {
       ),
     ));
 
-    await _dispatchNative('automontage_run', req.toJson());
-
     int step = 0;
     _autoMontageTimer = Timer.periodic(const Duration(milliseconds: 110), (timer) {
       step++;
@@ -1649,6 +1647,8 @@ class KadrEngineBridge {
         _applyGeneratedAutoMontage(req);
       }
     });
+
+    await _dispatchNative('automontage_run', req.toJson());
   }
 
   void _applyGeneratedAutoMontage(AutoMontageRequest req) {
