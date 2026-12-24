@@ -19,3 +19,6 @@
 # Kotlin metadata & coroutines
 -keepattributes Signature,InnerClasses,EnclosingMethod,RuntimeVisibleAnnotations
 -dontwarn kotlinx.coroutines.**
+
+# Optional Flutter Play Store deferred components references
+-dontwarn com.google.android.play.core.**

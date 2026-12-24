@@ -308,7 +308,7 @@ jobs:
               fi
             done
             mkdir -p app/ios/Runner
-            for item in Runner-Bridging-Header.h Assets.xcassets Base.lproj; do
+            for item in Runner-Bridging-Header.h SceneDelegate.swift Assets.xcassets Base.lproj; do
               if [ ! -e "app/ios/Runner/${item}" ] && [ -e "${SCAFFOLD_DIR}/ios/Runner/${item}" ]; then
                 cp -R "${SCAFFOLD_DIR}/ios/Runner/${item}" "app/ios/Runner/${item}"
               fi

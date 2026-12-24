@@ -8,7 +8,7 @@ struct TransformUniform {
     // (crop_left, crop_top, crop_right, crop_bottom)
     crop: vec4<f32>,
     // (src_aspect, dst_aspect, opacity, bg_mode: 0=solid, 1=gradient, 2=blur)
-    meta: vec4<f32>,
+    aspect_meta: vec4<f32>,
     bg_color_a: vec4<f32>,
     bg_color_b: vec4<f32>,
 };
@@ -45,7 +45,7 @@ fn sample_blurred_bg(uv: vec2<f32>) -> vec4<f32> {
 }
 
 fn compute_bg(uv: vec2<f32>) -> vec4<f32> {
-    let bg_mode = i32(round(params.meta.w));
+    let bg_mode = i32(round(params.aspect_meta.w));
     if (bg_mode == 1) {
         return mix(params.bg_color_a, params.bg_color_b, clamp(uv.y, 0.0, 1.0));
     }
@@ -58,7 +58,7 @@ fn compute_bg(uv: vec2<f32>) -> vec4<f32> {
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     let bg = compute_bg(in.uv);
-    let dst_aspect = max(params.meta.y, 1e-4);
+    let dst_aspect = max(params.aspect_meta.y, 1e-4);
     let centered = in.uv - vec2<f32>(0.5, 0.5) - params.translate_flags.xy;
     let aspect_pt = vec2<f32>(centered.x * dst_aspect, centered.y);
 
@@ -67,7 +67,7 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         params.inv_mat.z * aspect_pt.x + params.inv_mat.w * aspect_pt.y,
     );
 
-    let src_aspect = max(params.meta.x, 1e-4);
+    let src_aspect = max(params.aspect_meta.x, 1e-4);
     var src_uv = vec2<f32>(local.x / src_aspect, local.y);
     src_uv.x = src_uv.x * params.translate_flags.z;
     src_uv.y = src_uv.y * params.translate_flags.w;
@@ -84,6 +84,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     }
 
     let fg = textureSampleLevel(tex_src, samp, remapped, 0.0);
-    let alpha = clamp(fg.a * params.meta.z, 0.0, 1.0);
+    let alpha = clamp(fg.a * params.aspect_meta.z, 0.0, 1.0);
     return vec4<f32>(mix(bg.rgb, fg.rgb, alpha), max(bg.a, alpha));
 }

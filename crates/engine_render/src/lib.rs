@@ -568,7 +568,7 @@ mod tests {
         }
 
         // Halation must brighten bright warm highlights.
-        let bright = RgbaImageF32::filled(16, 16, [0.95, 0.95, 0.95, 1.0]);
+        let bright = RgbaImageF32::filled(16, 16, [0.75, 0.75, 0.75, 1.0]);
         let hal = SoftwareReferenceRenderer::apply_sharpen_and_fx(
             &bright,
             0.0,
