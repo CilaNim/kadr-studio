@@ -8,6 +8,7 @@ pub mod curves;
 pub mod error;
 pub mod half;
 pub mod hsl;
+pub mod lifecycle;
 pub mod lut3d;
 pub mod params;
 pub mod pipeline;
@@ -26,6 +27,9 @@ pub use hsl::{
     hsl_sector_weights, hsl_to_rgb, hue_distance_deg, linear_to_srgb, rec709_luma, rgb_to_hsl,
     skin_tone_mask, smoothstep, srgb_to_linear, HSL_CENTERS_DEG,
 };
+pub use lifecycle::{
+    pack_strided_rgba_for_wgpu, FrameHoldController, SurfaceErrorKind, SurfaceRecoveryAction,
+};
 pub use lut3d::{builtin_lut_presets, load_builtin_lut, Lut3D, LutCategory, LutPresetInfo};
 pub use params::{
     AdjustParams, BlendMode, CanvasBg, ChromaKeyParams, ColorGradeParams, ColorSpace, CropParams,
@@ -38,7 +42,8 @@ pub use pipeline::{
     blend_channel, build_color_grade_uniform, build_color_grade_uniform_with_aspect,
     build_composite_uniform, build_mask_chroma_uniform, build_mask_chroma_uniform_with_cutout,
     build_sharpen_fx_uniform, build_text_overlay_uniform, build_transform_uniform,
-    build_yuv_uniform, RenderGraph, RenderedFrame, SoftwareReferenceRenderer, INTERMEDIATE_FORMAT,
+    build_transition_composite_uniform, build_yuv_uniform, sanitize_f32, RenderGraph,
+    RenderedFrame, SoftwareReferenceRenderer, INTERMEDIATE_FORMAT,
 };
 pub use shaders::{validate_all_shaders, validate_shader, ALL_SHADERS};
 pub use text::{evaluate_text_animation, render_text_overlay, FontFace, TextAnimState};
@@ -734,5 +739,180 @@ mod tests {
         let lut = RgbCurvesLut::bake_or_identity(&collapsed);
         assert!(lut.is_identity);
         assert!((lut.sample_channel(0, 0.35) - 0.35).abs() < 1e-3);
+    }
+
+    // -----------------------------------------------------------------------
+    // 7. Surface Lifecycle, Hold-Last-Valid-Frame, Sanitization & Stride Pack
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn frame_hold_controller_holds_last_valid_and_survives_background_resume() {
+        let mut ctrl = FrameHoldController::new(1080, 1920);
+        assert!(ctrl.resolve_frame(None).is_none());
+
+        let first = RgbaImageF32::filled(4, 4, [0.2, 0.5, 0.8, 1.0]);
+        assert!(ctrl.resolve_frame(Some(first.clone())).is_some());
+        assert!(!ctrl.needs_redraw);
+
+        // Seeking / mode switch returning None holds last valid frame.
+        let held = ctrl.resolve_frame(None).expect("held frame");
+        assert_eq!(held.get(0, 0), first.get(0, 0));
+
+        // Background pauses without dropping frame; resume rebinds & flags redraw.
+        ctrl.on_background();
+        assert!(ctrl.paused);
+        assert!(ctrl.last_valid_frame.is_some());
+
+        assert!(ctrl.on_resume(720, 1280));
+        assert!(!ctrl.paused);
+        assert_eq!((ctrl.surface_width, ctrl.surface_height), (720, 1280));
+        assert!(ctrl.needs_redraw);
+        assert_eq!(ctrl.resolve_frame(None).expect("still held").get(0, 0), first.get(0, 0));
+    }
+
+    #[test]
+    fn frame_hold_controller_guards_zero_surface_and_maps_errors() {
+        let mut ctrl = FrameHoldController::default();
+        assert!(!ctrl.configure_surface(0, 0));
+        assert!(!ctrl.configure_surface(1080, 0));
+        assert_eq!(
+            ctrl.handle_surface_error(SurfaceErrorKind::Lost),
+            SurfaceRecoveryAction::LogAndHoldLastValid
+        );
+
+        assert!(ctrl.configure_surface(1280, 720));
+        assert!(!ctrl.configure_surface(0, 720));
+        assert_eq!((ctrl.surface_width, ctrl.surface_height), (1280, 720));
+
+        assert_eq!(
+            ctrl.handle_surface_error(SurfaceErrorKind::Outdated),
+            SurfaceRecoveryAction::ReconfigureAndRetry {
+                width: 1280,
+                height: 720,
+            }
+        );
+        assert_eq!(
+            ctrl.handle_surface_error(SurfaceErrorKind::Timeout),
+            SurfaceRecoveryAction::SkipFrameKeepLastValid
+        );
+        assert_eq!(
+            ctrl.handle_surface_error(SurfaceErrorKind::OutOfMemory),
+            SurfaceRecoveryAction::EvictCachesAndRetry
+        );
+        assert_eq!(
+            ctrl.handle_surface_error(SurfaceErrorKind::Other("driver".into())),
+            SurfaceRecoveryAction::LogAndHoldLastValid
+        );
+    }
+
+    #[test]
+    fn uniform_builders_sanitize_nan_and_inf() {
+        let all_finite = |bytes: &[u8]| -> bool {
+            bytes
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .all(|c| f32::from_le_bytes(*c).is_finite())
+        };
+
+        let tr = TransformParams {
+            translate_x: f32::NAN,
+            translate_y: f32::INFINITY,
+            scale_x: f32::NEG_INFINITY,
+            scale_y: f32::NAN,
+            rotation_rad: f32::NAN,
+            opacity: f32::INFINITY,
+            crop: CropParams {
+                left: f32::NAN,
+                top: f32::NEG_INFINITY,
+                right: f32::INFINITY,
+                bottom: f32::NAN,
+            },
+            ..Default::default()
+        };
+        let u_tr = build_transform_uniform(1920, 1080, 1080, 1920, &tr, &CanvasBg::Solid([f32::NAN; 4]));
+        assert!(all_finite(bytemuck::bytes_of(&u_tr)));
+
+        let mut grade = ColorGradeParams {
+            lut_intensity: f32::NAN,
+            ..Default::default()
+        };
+        grade.adjust.exposure = f32::INFINITY;
+        grade.adjust.vignette = f32::NAN;
+        grade.hsl.channels[0].hue = f32::NEG_INFINITY;
+        let u_cg = build_color_grade_uniform_with_aspect(&grade, true, 17, f32::NAN);
+        assert!(all_finite(bytemuck::bytes_of(&u_cg)));
+
+        let mask = MaskParams {
+            center_x: f32::NAN,
+            scale_x: f32::NEG_INFINITY,
+            rotation_rad: f32::INFINITY,
+            feather: f32::NAN,
+            ..Default::default()
+        };
+        let chroma = ChromaKeyParams {
+            enabled: true,
+            key_color_srgb: [f32::NAN, f32::INFINITY, f32::NEG_INFINITY],
+            intensity: f32::NAN,
+            smooth: f32::INFINITY,
+            spill: f32::NAN,
+        };
+        let cutout = CutoutRenderParams {
+            enabled: true,
+            feather: f32::NAN,
+            expand: f32::INFINITY,
+            invert: false,
+        };
+        let u_mc = build_mask_chroma_uniform_with_cutout(&mask, &chroma, &cutout, 0, 0);
+        assert!(all_finite(bytemuck::bytes_of(&u_mc)));
+
+        let fx = FxParams {
+            fx_type: FxType::Blur,
+            intensity: f32::NAN,
+            speed: f32::INFINITY,
+            time_sec: f32::NEG_INFINITY,
+            frame_index: 1,
+        };
+        let u_fx = build_sharpen_fx_uniform(f32::NAN, &fx, 0, 0);
+        assert!(all_finite(bytemuck::bytes_of(&u_fx)));
+
+        let trans = TransitionParams {
+            transition_type: TransitionType::Dissolve,
+            progress: f32::NAN,
+            direction_rad: f32::INFINITY,
+        };
+        let u_tc = build_transition_composite_uniform(true, BlendMode::Normal, &trans, f32::NAN, 0, 0);
+        assert!(all_finite(bytemuck::bytes_of(&u_tc)));
+    }
+
+    #[test]
+    fn pack_strided_rgba_aligns_to_256_bytes() {
+        let width = 10u32; // 40 bytes/row
+        let height = 3u32;
+        let src_stride = 64usize; // padded source stride
+        let mut src = vec![0xAAu8; src_stride * height as usize];
+        for y in 0..height as usize {
+            for x in 0..(width as usize * 4) {
+                src[y * src_stride + x] = (y * 32 + x) as u8;
+            }
+        }
+
+        let (packed, bpr) = pack_strided_rgba_for_wgpu(&src, width, height, src_stride)
+            .expect("valid strided buffer");
+        assert_eq!(bpr, 256);
+        assert!(bpr.is_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT));
+        assert_eq!(packed.len(), 256 * height as usize);
+
+        for y in 0..height as usize {
+            assert_eq!(
+                &packed[y * 256..y * 256 + 40],
+                &src[y * src_stride..y * src_stride + 40]
+            );
+            assert!(packed[y * 256 + 40..y * 256 + 256].iter().all(|&b| b == 0));
+        }
+
+        assert!(pack_strided_rgba_for_wgpu(&src, 0, height, src_stride).is_none());
+        assert!(pack_strided_rgba_for_wgpu(&src, width, height, 20).is_none());
+        assert!(pack_strided_rgba_for_wgpu(&src[..10], width, height, src_stride).is_none());
     }
 }

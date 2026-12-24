@@ -22,6 +22,9 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
   private var videoOutput: AVPlayerItemVideoOutput?
   private var displayLink: CADisplayLink?
   private var currentVideoPath: String?
+  private var itemStatusObserver: NSKeyValueObservation?
+  private var seekInFlight = false
+  private var pendingSeekMs: Int?
 
   init(textureRegistry: FlutterTextureRegistry) {
     self.textureRegistry = textureRegistry
@@ -66,8 +69,8 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
 
   // MARK: - Media Import & AVPlayer Preview Playback
 
-  func importAndProbeMedia(uriString: String) -> [String: Any] {
-    let localURL = resolveToCacheURL(uriString: uriString)
+  func importAndProbeMedia(uriString: String, projectId: String = "default") -> [String: Any] {
+    let (localURL, relativePath) = resolveToPersistentURL(uriString: uriString, projectId: projectId)
     let asset = AVURLAsset(url: localURL)
     let durSec = CMTimeGetSeconds(asset.duration)
     let durationUs = durSec.isFinite && durSec > 0 ? Int64(durSec * 1_000_000.0) : 0
@@ -80,36 +83,59 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
     }
     return [
       "path": localURL.path,
+      "relative_path": relativePath,
       "duration_us": durationUs,
       "width": width,
       "height": height,
     ]
   }
 
-  private func resolveToCacheURL(uriString: String) -> URL {
+  /// Deterministic FNV-1a 64-bit hex hash (stable across launches, unlike Swift's randomized hashValue).
+  private func fnv1a64Hex(_ input: String) -> String {
+    var hash: UInt64 = 0xcbf29ce484222325
+    for byte in input.utf8 {
+      hash ^= UInt64(byte)
+      hash = hash &* 0x100000001b3
+    }
+    return String(format: "%016llx", hash)
+  }
+
+  private func resolveToPersistentURL(uriString: String, projectId: String = "default") -> (URL, String) {
     let srcURL = uriString.hasPrefix("file://")
       ? (URL(string: uriString) ?? URL(fileURLWithPath: String(uriString.dropFirst(7))))
       : URL(fileURLWithPath: uriString)
+    // Short-circuit if the file already lives inside persistent KadrStudio/projects storage.
+    if srcURL.path.contains("/KadrStudio/projects/"),
+       FileManager.default.fileExists(atPath: srcURL.path) {
+      let rel = srcURL.path.components(separatedBy: "/media/").last.map { "media/\($0)" } ?? srcURL.lastPathComponent
+      return (srcURL, rel)
+    }
     let needsStop = srcURL.startAccessingSecurityScopedResource()
     defer {
       if needsStop {
         srcURL.stopAccessingSecurityScopedResource()
       }
     }
-    let cacheDir = URL(fileURLWithPath: NSTemporaryDirectory()).appendingPathComponent("kadr_media", isDirectory: true)
-    try? FileManager.default.createDirectory(at: cacheDir, withIntermediateDirectories: true)
+    let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
+    let safeProj = projectId
+      .replacingOccurrences(of: "[^a-zA-Z0-9._-]", with: "_", options: .regularExpression)
+    let projDir = safeProj.isEmpty ? "default" : safeProj
+    let mediaDir = appSupport
+      .appendingPathComponent("KadrStudio/projects/\(projDir)/media", isDirectory: true)
+    try? FileManager.default.createDirectory(at: mediaDir, withIntermediateDirectories: true)
     let ext = srcURL.pathExtension.isEmpty ? "mp4" : srcURL.pathExtension
-    let hash = String(abs(uriString.hashValue))
-    let dstURL = cacheDir.appendingPathComponent("\(hash).\(ext)")
+    let fileName = "\(fnv1a64Hex(uriString)).\(ext)"
+    let dstURL = mediaDir.appendingPathComponent(fileName)
     if FileManager.default.fileExists(atPath: dstURL.path) {
-      return dstURL
+      return (dstURL, "media/\(fileName)")
     }
     do {
       try FileManager.default.copyItem(at: srcURL, to: dstURL)
-      return dstURL
+      return (dstURL, "media/\(fileName)")
     } catch {
-      print("KadrMedia: failed to copy \(uriString) to cache: \(error.localizedDescription)")
-      return srcURL
+      print("[MEDIA] failed to copy \(uriString) to persistent dir: \(error.localizedDescription)")
+      return (srcURL, srcURL.lastPathComponent)
     }
   }
 
@@ -121,7 +147,7 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
     muted: Bool,
     playing: Bool
   ) -> Bool {
-    let resolvedURL = resolveToCacheURL(uriString: path)
+    let (resolvedURL, _) = resolveToPersistentURL(uriString: path)
     let targetVol: Float = muted ? 0.0 : min(max(volume, 0.0), 1.0)
     let targetSpeed: Float = min(max(speed, 0.1), 8.0)
 
@@ -156,6 +182,12 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
     videoPlayer = player
     videoOutput = output
     currentVideoPath = resolvedURL.path
+    itemStatusObserver = item.observe(\.status, options: [.new]) { observedItem, _ in
+      if observedItem.status == .failed {
+        let msg = observedItem.error?.localizedDescription ?? "Unknown AVPlayerItem error"
+        print("[DECODER] AVPlayerItem failed for \(resolvedURL.lastPathComponent): \(msg)")
+      }
+    }
 
     let link = CADisplayLink(target: self, selector: #selector(onDisplayLinkTick))
     link.add(to: .main, forMode: .common)
@@ -172,10 +204,27 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
 
   func seekVideo(positionMs: Int) {
     guard let player = videoPlayer else { return }
-    let safeSec = Double(max(0, positionMs)) / 1000.0
+    var safeSec = Double(max(0, positionMs)) / 1000.0
+    if let item = player.currentItem {
+      let durSec = CMTimeGetSeconds(item.duration)
+      if durSec.isFinite && durSec > 0 {
+        safeSec = min(safeSec, durSec)
+      }
+    }
+    if seekInFlight {
+      pendingSeekMs = Int(safeSec * 1000.0)
+      return
+    }
+    seekInFlight = true
     let target = CMTime(seconds: safeSec, preferredTimescale: 1000)
     player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero) { [weak self] _ in
-      self?.pullLatestVideoFrame()
+      guard let self = self else { return }
+      self.seekInFlight = false
+      self.pullLatestVideoFrame()
+      if let nextMs = self.pendingSeekMs {
+        self.pendingSeekMs = nil
+        self.seekVideo(positionMs: nextMs)
+      }
     }
   }
 
@@ -217,6 +266,11 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
   }
 
   private func releaseVideoPlayer() {
+    // Hold-Last-Valid-Frame: keep latestPixelBuffer intact across clip switches, seeks, and errors.
+    itemStatusObserver?.invalidate()
+    itemStatusObserver = nil
+    seekInFlight = false
+    pendingSeekMs = nil
     displayLink?.invalidate()
     displayLink = nil
     videoPlayer?.pause()

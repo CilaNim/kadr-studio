@@ -300,7 +300,7 @@ impl ExportJob {
         });
 
         if self.is_cancelled() {
-            let _ = fs::remove_file(&part_path);
+            remove_file_logged(&part_path, "export cancel (prepare)");
             on_progress(ExportProgress {
                 fraction: 0.0,
                 frames_done: 0,
@@ -325,7 +325,7 @@ impl ExportJob {
         for frame_idx in 0..total_frames {
             if self.is_cancelled() {
                 drop(muxer);
-                let _ = fs::remove_file(&part_path);
+                remove_file_logged(&part_path, "export cancel (render loop)");
                 on_progress(ExportProgress {
                     fraction: frame_idx as f32 / total_frames.max(1) as f32,
                     frames_done: frame_idx,
@@ -341,7 +341,7 @@ impl ExportJob {
                 Ok(f) => f,
                 Err(err) => {
                     drop(muxer);
-                    let _ = fs::remove_file(&part_path);
+                    remove_file_logged(&part_path, "export render error");
                     on_progress(ExportProgress {
                         fraction: frame_idx as f32 / total_frames.max(1) as f32,
                         frames_done: frame_idx,
@@ -355,7 +355,7 @@ impl ExportJob {
 
             if let Err(err) = muxer.write_video_sample(&frame.data) {
                 drop(muxer);
-                let _ = fs::remove_file(&part_path);
+                remove_file_logged(&part_path, "export mux sample error");
                 on_progress(ExportProgress {
                     fraction: frame_idx as f32 / total_frames.max(1) as f32,
                     frames_done: frame_idx,
@@ -395,14 +395,14 @@ impl ExportJob {
             });
             if let Err(err) = muxer.write_audio_buffer(audio_buf) {
                 drop(muxer);
-                let _ = fs::remove_file(&part_path);
+                remove_file_logged(&part_path, "export mux audio error");
                 return Err(err);
             }
         }
 
         if self.is_cancelled() {
             drop(muxer);
-            let _ = fs::remove_file(&part_path);
+            remove_file_logged(&part_path, "export cancel (pre-finalize)");
             on_progress(ExportProgress {
                 fraction: 0.97,
                 frames_done: total_frames,
@@ -422,12 +422,12 @@ impl ExportJob {
         });
 
         if let Err(err) = muxer.finish() {
-            let _ = fs::remove_file(&part_path);
+            remove_file_logged(&part_path, "export finalize error");
             return Err(err);
         }
 
         if self.is_cancelled() {
-            let _ = fs::remove_file(&part_path);
+            remove_file_logged(&part_path, "export cancel (post-finalize)");
             on_progress(ExportProgress {
                 fraction: 0.99,
                 frames_done: total_frames,
@@ -486,8 +486,8 @@ impl ExportJob {
         for frame_idx in 0..total_frames {
             if self.is_cancelled() {
                 drop(encoder);
-                let _ = fs::remove_file(&self.settings.output_path);
-                let _ = fs::remove_file(self.partial_output_path());
+                remove_file_logged(&self.settings.output_path, "encoder export cancel (output)");
+                remove_file_logged(&self.partial_output_path(), "encoder export cancel (part)");
                 on_progress(ExportProgress {
                     fraction: frame_idx as f32 / total_frames.max(1) as f32,
                     frames_done: frame_idx,
@@ -561,7 +561,9 @@ impl ExportJob {
         self.run_with_callback(
             audio,
             |progress| {
-                let _ = tx.try_send(progress);
+                if let Err(err) = tx.try_send(progress) {
+                    eprintln!("[MEDIA] Dropping export progress update: {err}");
+                }
             },
             render_frame,
         )
@@ -573,4 +575,15 @@ pub fn has_partial_file(output_path: &Path) -> bool {
     let mut s = output_path.as_os_str().to_os_string();
     s.push(".part");
     PathBuf::from(s).exists()
+}
+
+fn remove_file_logged(path: &Path, context: &str) {
+    if let Err(err) = fs::remove_file(path) {
+        if err.kind() != std::io::ErrorKind::NotFound {
+            eprintln!(
+                "[MEDIA] Failed to remove '{}' during {context}: {err}",
+                path.display()
+            );
+        }
+    }
 }

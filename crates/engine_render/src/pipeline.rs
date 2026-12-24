@@ -966,6 +966,16 @@ fn eval_mask_sdf(u: f32, v: f32, mask: &MaskParams, cos_r: f32, sin_r: f32) -> f
     }
 }
 
+/// Replace non-finite floats (`NaN`, `±inf`) with `fallback` before uploading to GPU uniforms.
+#[inline]
+pub fn sanitize_f32(v: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v
+    } else {
+        fallback
+    }
+}
+
 /// Build the 16-byte aligned `TransformUniform` matching `transform_crop.wgsl`.
 pub fn build_transform_uniform(
     src_w: u32,
@@ -975,8 +985,8 @@ pub fn build_transform_uniform(
     transform: &TransformParams,
     bg: &CanvasBg,
 ) -> TransformUniform {
-    let src_aspect = src_w as f32 / src_h.max(1) as f32;
-    let dst_aspect = dst_w as f32 / dst_h.max(1) as f32;
+    let src_aspect = sanitize_f32(src_w as f32 / src_h.max(1) as f32, 1.0).max(1e-4);
+    let dst_aspect = sanitize_f32(dst_w as f32 / dst_h.max(1) as f32, 1.0).max(1e-4);
 
     let fit_scale = match transform.fit_mode {
         1 => (dst_aspect / src_aspect).max(1.0), // cover
@@ -984,38 +994,62 @@ pub fn build_transform_uniform(
         _ => (dst_aspect / src_aspect).min(1.0), // contain
     };
 
-    let mut sx = transform.scale_x.max(1e-4) * fit_scale;
-    let mut sy = transform.scale_y.max(1e-4) * fit_scale;
+    let raw_sx = sanitize_f32(transform.scale_x, 1.0).max(1e-4);
+    let raw_sy = sanitize_f32(transform.scale_y, 1.0).max(1e-4);
+    let mut sx = raw_sx * fit_scale;
+    let mut sy = raw_sy * fit_scale;
     if transform.fit_mode == 2 {
-        sx = transform.scale_x.max(1e-4) * (dst_aspect / src_aspect);
-        sy = transform.scale_y.max(1e-4);
+        sx = raw_sx * (dst_aspect / src_aspect);
+        sy = raw_sy;
     }
 
-    let c = transform.rotation_rad.cos();
-    let s = transform.rotation_rad.sin();
-    let inv_mat = [c / sx, s / sx, -s / sy, c / sy];
+    let rot = sanitize_f32(transform.rotation_rad, 0.0);
+    let c = rot.cos();
+    let s = rot.sin();
+    let inv_mat = [
+        sanitize_f32(c / sx, 1.0),
+        sanitize_f32(s / sx, 0.0),
+        sanitize_f32(-s / sy, 0.0),
+        sanitize_f32(c / sy, 1.0),
+    ];
+
+    let sanitize_rgba = |col: [f32; 4], def_a: f32| -> [f32; 4] {
+        [
+            sanitize_f32(col[0], 0.0),
+            sanitize_f32(col[1], 0.0),
+            sanitize_f32(col[2], 0.0),
+            sanitize_f32(col[3], def_a),
+        ]
+    };
 
     let (bg_mode, bg_a, bg_b) = match *bg {
-        CanvasBg::Solid(col) => (0.0, col, [0.0; 4]),
-        CanvasBg::Gradient { top, bottom } => (1.0, top, bottom),
+        CanvasBg::Solid(col) => (0.0, sanitize_rgba(col, 1.0), [0.0; 4]),
+        CanvasBg::Gradient { top, bottom } => {
+            (1.0, sanitize_rgba(top, 1.0), sanitize_rgba(bottom, 1.0))
+        }
         CanvasBg::BlurSource { .. } => (2.0, [0.0, 0.0, 0.0, 1.0], [0.0; 4]),
     };
 
     TransformUniform {
         inv_mat,
         translate_flags: [
-            transform.translate_x,
-            transform.translate_y,
+            sanitize_f32(transform.translate_x, 0.0),
+            sanitize_f32(transform.translate_y, 0.0),
             if transform.mirror_x { -1.0 } else { 1.0 },
             if transform.flip_y { -1.0 } else { 1.0 },
         ],
         crop: [
-            transform.crop.left.clamp(0.0, 1.0),
-            transform.crop.top.clamp(0.0, 1.0),
-            transform.crop.right.clamp(0.0, 1.0),
-            transform.crop.bottom.clamp(0.0, 1.0),
+            sanitize_f32(transform.crop.left, 0.0).clamp(0.0, 1.0),
+            sanitize_f32(transform.crop.top, 0.0).clamp(0.0, 1.0),
+            sanitize_f32(transform.crop.right, 1.0).clamp(0.0, 1.0),
+            sanitize_f32(transform.crop.bottom, 1.0).clamp(0.0, 1.0),
         ],
-        meta: [src_aspect, dst_aspect, transform.opacity.clamp(0.0, 1.0), bg_mode],
+        meta: [
+            src_aspect,
+            dst_aspect,
+            sanitize_f32(transform.opacity, 1.0).clamp(0.0, 1.0),
+            bg_mode,
+        ],
         bg_color_a: bg_a,
         bg_color_b: bg_b,
     }
@@ -1041,38 +1075,34 @@ pub fn build_color_grade_uniform_with_aspect(
     let mut hsl_sat = [[0.0f32; 4]; 2];
     let mut hsl_lum = [[0.0f32; 4]; 2];
     for (i, ch) in grade.hsl.channels.iter().enumerate() {
-        hsl_hue[i / 4][i % 4] = ch.hue;
-        hsl_sat[i / 4][i % 4] = ch.saturation;
-        hsl_lum[i / 4][i % 4] = ch.luminance;
+        hsl_hue[i / 4][i % 4] = sanitize_f32(ch.hue, 0.0);
+        hsl_sat[i / 4][i % 4] = sanitize_f32(ch.saturation, 0.0);
+        hsl_lum[i / 4][i % 4] = sanitize_f32(ch.luminance, 0.0);
     }
 
-    let aspect = if aspect_ratio.is_finite() {
-        aspect_ratio.clamp(0.25, 4.0)
-    } else {
-        1.0
-    };
+    let aspect = sanitize_f32(aspect_ratio, 1.0).clamp(0.25, 4.0);
 
     ColorGradeUniform {
         adjust0: [
-            grade.adjust.exposure,
-            grade.adjust.contrast,
-            grade.adjust.brightness,
-            grade.adjust.saturation,
+            sanitize_f32(grade.adjust.exposure, 0.0),
+            sanitize_f32(grade.adjust.contrast, 0.0),
+            sanitize_f32(grade.adjust.brightness, 0.0),
+            sanitize_f32(grade.adjust.saturation, 0.0),
         ],
         adjust1: [
-            grade.adjust.vibrance,
-            grade.adjust.temperature,
-            grade.adjust.tint,
-            grade.adjust.highlights,
+            sanitize_f32(grade.adjust.vibrance, 0.0),
+            sanitize_f32(grade.adjust.temperature, 0.0),
+            sanitize_f32(grade.adjust.tint, 0.0),
+            sanitize_f32(grade.adjust.highlights, 0.0),
         ],
         adjust2: [
-            grade.adjust.shadows,
-            grade.adjust.fade,
-            grade.adjust.vignette,
-            grade.adjust.grain,
+            sanitize_f32(grade.adjust.shadows, 0.0),
+            sanitize_f32(grade.adjust.fade, 0.0),
+            sanitize_f32(grade.adjust.vignette, 0.0),
+            sanitize_f32(grade.adjust.grain, 0.0),
         ],
         flags: [
-            grade.lut_intensity.clamp(0.0, 1.0),
+            sanitize_f32(grade.lut_intensity, 0.0).clamp(0.0, 1.0),
             if grade.lut_enabled { 1.0 } else { 0.0 },
             if grade.bypass { 1.0 } else { 0.0 },
             grade.frame_index as f32,
@@ -1080,7 +1110,7 @@ pub fn build_color_grade_uniform_with_aspect(
         flags2: [
             if curves_enabled { 1.0 } else { 0.0 },
             if grade.hsl.is_identity() { 0.0 } else { 1.0 },
-            lut_size as f32,
+            (lut_size.max(2)) as f32,
             aspect,
         ],
         hsl_hue,
@@ -1112,31 +1142,42 @@ pub fn build_mask_chroma_uniform_with_cutout(
     cutout_width: u32,
     cutout_height: u32,
 ) -> MaskChromaUniform {
+    let rot = sanitize_f32(mask.rotation_rad, 0.0);
     MaskChromaUniform {
         mask_meta: [
             mask.mask_type as u32 as f32,
             if mask.invert { 1.0 } else { 0.0 },
-            mask.feather,
-            mask.corner_radius,
+            sanitize_f32(mask.feather, 0.05).clamp(0.0, 1.0),
+            sanitize_f32(mask.corner_radius, 0.05).clamp(0.0, 1.0),
         ],
-        mask_rect: [mask.center_x, mask.center_y, mask.scale_x, mask.scale_y],
+        mask_rect: [
+            sanitize_f32(mask.center_x, 0.5),
+            sanitize_f32(mask.center_y, 0.5),
+            sanitize_f32(mask.scale_x, 0.4).max(1e-4),
+            sanitize_f32(mask.scale_y, 0.4).max(1e-4),
+        ],
         mask_rot: [
-            mask.rotation_rad.cos(),
-            mask.rotation_rad.sin(),
+            rot.cos(),
+            rot.sin(),
             1.0 / cutout_width.max(1) as f32,
             1.0 / cutout_height.max(1) as f32,
         ],
         chroma_color: [
-            chroma.key_color_srgb[0],
-            chroma.key_color_srgb[1],
-            chroma.key_color_srgb[2],
+            sanitize_f32(chroma.key_color_srgb[0], 0.0).clamp(0.0, 1.0),
+            sanitize_f32(chroma.key_color_srgb[1], 1.0).clamp(0.0, 1.0),
+            sanitize_f32(chroma.key_color_srgb[2], 0.0).clamp(0.0, 1.0),
             if chroma.enabled { 1.0 } else { 0.0 },
         ],
-        chroma_params: [chroma.intensity, chroma.smooth, chroma.spill, 0.0],
+        chroma_params: [
+            sanitize_f32(chroma.intensity, 0.25).clamp(0.0, 1.0),
+            sanitize_f32(chroma.smooth, 0.1).clamp(0.0, 1.0),
+            sanitize_f32(chroma.spill, 0.5).clamp(0.0, 1.0),
+            0.0,
+        ],
         cutout_params: [
             if cutout.enabled { 1.0 } else { 0.0 },
-            cutout.feather.clamp(0.0, 1.0),
-            cutout.expand.clamp(-1.0, 1.0),
+            sanitize_f32(cutout.feather, 0.0).clamp(0.0, 1.0),
+            sanitize_f32(cutout.expand, 0.0).clamp(-1.0, 1.0),
             if cutout.invert { 1.0 } else { 0.0 },
         ],
     }
@@ -1166,9 +1207,14 @@ pub fn build_sharpen_fx_uniform(
     height: u32,
 ) -> SharpenFxUniform {
     SharpenFxUniform {
-        params0: [sharpen, fx.fx_type as u32 as f32, fx.intensity, fx.speed],
+        params0: [
+            sanitize_f32(sharpen, 0.0).clamp(0.0, 2.0),
+            fx.fx_type as u32 as f32,
+            sanitize_f32(fx.intensity, 0.0).clamp(0.0, 1.0),
+            sanitize_f32(fx.speed, 1.0).max(0.05),
+        ],
         params1: [
-            fx.time_sec,
+            sanitize_f32(fx.time_sec, 0.0),
             fx.frame_index as f32,
             1.0 / width.max(1) as f32,
             1.0 / height.max(1) as f32,
@@ -1190,15 +1236,28 @@ pub fn build_composite_uniform(
             if is_transition { 1.0 } else { 0.0 },
             blend_mode as u32 as f32,
             transition.transition_type as u32 as f32,
-            transition.progress,
+            sanitize_f32(transition.progress, 0.0).clamp(0.0, 1.0),
         ],
         params1: [
-            transition.direction_rad,
-            overlay_opacity,
+            sanitize_f32(transition.direction_rad, 0.0),
+            sanitize_f32(overlay_opacity, 1.0).clamp(0.0, 1.0),
             1.0 / width.max(1) as f32,
             1.0 / height.max(1) as f32,
         ],
     }
+}
+
+/// Alias for [`build_composite_uniform`] matching uniform struct naming.
+#[inline]
+pub fn build_transition_composite_uniform(
+    is_transition: bool,
+    blend_mode: BlendMode,
+    transition: &TransitionParams,
+    overlay_opacity: f32,
+    width: u32,
+    height: u32,
+) -> TransitionCompositeUniform {
+    build_composite_uniform(is_transition, blend_mode, transition, overlay_opacity, width, height)
 }
 
 /// Build `TextOverlayUniform` matching `text_overlay.wgsl`.
@@ -1210,12 +1269,17 @@ pub fn build_text_overlay_uniform(
 ) -> TextOverlayUniform {
     TextOverlayUniform {
         params0: [
-            opacity.clamp(0.0, 1.0),
+            sanitize_f32(opacity, 1.0).clamp(0.0, 1.0),
             if shadow_enabled { 1.0 } else { 0.0 },
-            offset_uv[0],
-            offset_uv[1],
+            sanitize_f32(offset_uv[0], 0.0),
+            sanitize_f32(offset_uv[1], 0.0),
         ],
-        shadow_color,
+        shadow_color: [
+            sanitize_f32(shadow_color[0], 0.0),
+            sanitize_f32(shadow_color[1], 0.0),
+            sanitize_f32(shadow_color[2], 0.0),
+            sanitize_f32(shadow_color[3], 1.0),
+        ],
     }
 }
 

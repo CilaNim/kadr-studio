@@ -19,10 +19,11 @@ use engine_media::{
     estimate_file_size_mb, import_fonts_batch, parse_assets_manifest, parse_srt, parse_srt_file,
     serialize_srt, starter_font_catalog, starter_sticker_catalog, starter_title_templates,
     verify_downloaded_asset, verify_model_file, write_srt_file, AssetsManifest, AudioBuffer,
-    BatchFontImportReport, ExportJob, ExportProgress, ExportReport, ExportSettings, ExportStage,
-    FontEntry, FrameCache, MemoryPressure, ModelEntry, ModelId, ModelManager as MediaModelManager,
-    ModelStatus, ProxyManager, ProxyPolicy, ProxyStatus, ResolveMode, ReverseCacheManager,
-    StickerEntry, SubtitleCue, ThumbnailCache, TitleTemplate, VideoFrame,
+    BatchFontImportReport, DecoderPool, ExportJob, ExportProgress, ExportReport, ExportSettings,
+    ExportStage, FontEntry, FrameCache, MemoryPressure, ModelEntry, ModelId,
+    ModelManager as MediaModelManager, ModelStatus, ProxyManager, ProxyPolicy, ProxyStatus,
+    ResolveMode, ReverseCacheManager, SeekCoalescer, StickerEntry, SubtitleCue, ThumbnailCache,
+    TitleTemplate, VideoFrame, DEFAULT_MAX_HW_DECODERS,
 };
 use engine_ml::{
     apply_style_to_all as ml_apply_style_to_all, parse_srt as ml_parse_srt,
@@ -34,12 +35,13 @@ use engine_ml::{
 use engine_render::{
     builtin_lut_presets, compute_histogram_linear, load_builtin_lut, AdjustParams,
     BlendMode as RenderBlendMode, CanvasBg as RenderCanvasBg, ChromaKeyParams, ColorGradeParams,
-    CropParams, CurvePoint as RenderCurvePoint, CutoutRenderParams, FontFace, FxParams,
-    FxType as RenderFxType, Histogram256, HslChannelParams, HslConfig as RenderHslConfig, Lut3D,
-    LutPresetInfo, MaskParams, MaskType as RenderMaskType, RgbCurves as RenderRgbCurves,
-    RgbaImageF32, SoftwareReferenceRenderer, TextAnimation as RenderTextAnim, TextBgPill, TextFill,
-    TextOverlayParams, TextShadow as RenderTextShadow, TextStroke as RenderTextStroke,
-    TransformParams, TransitionParams, TransitionType as RenderTransitionType,
+    CropParams, CurvePoint as RenderCurvePoint, CutoutRenderParams, FontFace,
+    FrameHoldController, FxParams, FxType as RenderFxType, Histogram256, HslChannelParams,
+    HslConfig as RenderHslConfig, Lut3D, LutPresetInfo, MaskParams, MaskType as RenderMaskType,
+    RgbCurves as RenderRgbCurves, RgbaImageF32, SoftwareReferenceRenderer,
+    TextAnimation as RenderTextAnim, TextBgPill, TextFill, TextOverlayParams,
+    TextShadow as RenderTextShadow, TextStroke as RenderTextStroke, TransformParams,
+    TransitionParams, TransitionType as RenderTransitionType,
 };
 use engine_timeline::{
     autosave_path_for, discard_recovery, export_template, has_recovery_file, instantiate_template,
@@ -48,10 +50,11 @@ use engine_timeline::{
     CanvasConfig, ChromaKeyConfig, Clip, ClipId, ColorAdjust, ColorGrade, CommandStack, CropRect,
     CurvePoint, CutoutConfig, Easing, FitMode, FxConfig, FxType, HslConfig, KeyframeProperty,
     KeyframeValue, LutConfig, MaskConfig, MaskShape, MediaId, OverlayTrack, OverlayTrackKind,
-    Project, ProjectTemplate, RationalFps, RecoveryLoad, RgbCurves, SerializationFormat,
-    SpeedConfig, SpeedPreset, TemplateSlotBinding, TextAnimationType, TextStyleConfig, TimeUs,
-    TimelineCommand, TrackId, Transform, TransitionConfig, TransitionType, TrimEdge,
-    VoiceChangerPreset, DEFAULT_AUTOSAVE_INTERVAL_MS, DEFAULT_UNDO_DEPTH,
+    Project, ProjectStore, ProjectTemplate, RationalFps, RecoveryLoad, ResolvedMediaPath,
+    RgbCurves, SaveReport, SerializationFormat, SpeedConfig, SpeedPreset, StoragePreferences,
+    TemplateSlotBinding, TextAnimationType, TextStyleConfig, TimeUs, TimelineCommand, TrackId,
+    Transform, TransitionConfig, TransitionType, TrimEdge, VoiceChangerPreset,
+    DEFAULT_AUTOSAVE_INTERVAL_MS, DEFAULT_UNDO_DEPTH,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -143,12 +146,33 @@ pub struct ProjectSummary {
     pub audio_track_count: usize,
 }
 
-/// Thread-safe editor session coordinating all four Kadr Studio Rust engines.
+/// Status of a referenced media asset checked inside the project directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MediaStatusEntry {
+    pub media_id: Option<MediaId>,
+    pub stored_ref: String,
+    pub expected_path: PathBuf,
+    pub missing: bool,
+}
+
+/// Output returned when loading a project with automatic `.bak` fallback recovery.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RecoveryLoadSummary {
+    pub project: ProjectSummary,
+    pub recovered_from_backup: bool,
+}
+
+/// Thread-safe editor session coordinating all Kadr Studio Rust engines.
 pub struct EditorSession {
     project: Arc<RwLock<Project>>,
     commands: Arc<RwLock<CommandStack>>,
     autosave: Arc<RwLock<AutosaveScheduler>>,
     project_path: Arc<RwLock<Option<PathBuf>>>,
+    app_data_dir: PathBuf,
+    storage_prefs: Arc<RwLock<StoragePreferences>>,
+    frame_hold: Arc<RwLock<FrameHoldController>>,
+    seek_coalescer: Arc<SeekCoalescer>,
+    decoder_pool: Arc<DecoderPool>,
     frame_cache: FrameCache,
     thumbnail_cache: ThumbnailCache,
     proxy_manager: Arc<ProxyManager>,
@@ -187,6 +211,12 @@ impl EditorSession {
             stage: ExportStage::Preparing,
         };
 
+        let app_data_dir = config
+            .models_dir
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_else(|| config.models_dir.clone());
+        let storage_prefs = StoragePreferences::load(&app_data_dir);
         let ml_models = Arc::new(MlModelManager::new(&config.models_dir)?);
         let cutout_engine = Arc::new(AutoCutoutEngine::new(
             &config.cutout_cache_dir,
@@ -200,6 +230,11 @@ impl EditorSession {
                 config.autosave_interval_ms,
             ))),
             project_path: Arc::new(RwLock::new(None)),
+            app_data_dir,
+            storage_prefs: Arc::new(RwLock::new(storage_prefs)),
+            frame_hold: Arc::new(RwLock::new(FrameHoldController::new(1080, 1920))),
+            seek_coalescer: Arc::new(SeekCoalescer::new()),
+            decoder_pool: Arc::new(DecoderPool::new(DEFAULT_MAX_HW_DECODERS)),
             frame_cache: FrameCache::new(config.frame_cache_bytes),
             thumbnail_cache: ThumbnailCache::new(config.thumbnail_cache_bytes),
             proxy_manager: Arc::new(ProxyManager::new(
@@ -288,9 +323,171 @@ impl EditorSession {
         let proj = self.project.read().clone();
         save_project_atomic(&proj, path, format)?;
         *self.project_path.write() = Some(path.to_path_buf());
-        let _ = discard_recovery(path);
+        if let Err(err) = discard_recovery(path) {
+            tracing::warn!(
+                "[SAVE] failed to discard recovery file for {}: {err}",
+                path.display()
+            );
+        }
         self.autosave.write().record_saved(proj.modified_at_epoch_ms);
         Ok(())
+    }
+
+    pub fn app_data_dir(&self) -> &Path {
+        &self.app_data_dir
+    }
+
+    pub fn storage_get_preferences(&self) -> StoragePreferences {
+        self.storage_prefs.read().clone()
+    }
+
+    pub fn storage_set_preferences(&self, prefs: StoragePreferences) -> FfiResult<PathBuf> {
+        let saved_path = prefs.save(&self.app_data_dir)?;
+        *self.storage_prefs.write() = prefs;
+        Ok(saved_path)
+    }
+
+    pub fn project_save_with_backup(
+        &self,
+        project_dir: &Path,
+        format: SerializationFormat,
+        cover_bytes: Option<&[u8]>,
+    ) -> FfiResult<SaveReport> {
+        let proj = self.project.read().clone();
+        let prefs = self.storage_prefs.read().clone();
+        let report = ProjectStore::save_project_two_tier(
+            &proj,
+            project_dir,
+            format,
+            cover_bytes,
+            &prefs,
+            None,
+        )?;
+        *self.project_path.write() = Some(report.local_path.clone());
+        self.autosave.write().record_saved(proj.modified_at_epoch_ms);
+        Ok(report)
+    }
+
+    pub fn project_load_with_recovery(
+        &self,
+        project_dir: &Path,
+        format: SerializationFormat,
+    ) -> FfiResult<RecoveryLoadSummary> {
+        let (proj, recovered_from_backup) =
+            ProjectStore::load_project_with_bak_fallback(project_dir, format)?;
+        if recovered_from_backup {
+            tracing::warn!(
+                "[SAVE] recovered project from backup in {}",
+                project_dir.display()
+            );
+        }
+        let summary = summarize_project(&proj);
+        let main_path = ProjectStore::project_file_path(project_dir, format);
+        *self.project.write() = proj;
+        self.commands.write().clear();
+        *self.project_path.write() = Some(main_path);
+        Ok(RecoveryLoadSummary {
+            project: summary,
+            recovered_from_backup,
+        })
+    }
+
+    pub fn project_check_media_status(
+        &self,
+        project_dir: &Path,
+        refs: &[(Option<MediaId>, String)],
+    ) -> Vec<MediaStatusEntry> {
+        refs.iter()
+            .map(|(media_id, stored_ref)| match ProjectStore::resolve_media_path(project_dir, stored_ref) {
+                ResolvedMediaPath::Available(path) => MediaStatusEntry {
+                    media_id: *media_id,
+                    stored_ref: stored_ref.clone(),
+                    expected_path: path,
+                    missing: false,
+                },
+                ResolvedMediaPath::Missing {
+                    expected_path,
+                    relative_ref,
+                } => {
+                    tracing::warn!("[MEDIA] missing project media asset: {relative_ref}");
+                    MediaStatusEntry {
+                        media_id: *media_id,
+                        stored_ref: relative_ref,
+                        expected_path,
+                        missing: true,
+                    }
+                }
+            })
+            .collect()
+    }
+
+    pub fn preview_configure_surface(&self, width: u32, height: u32) -> bool {
+        let ok = self.frame_hold.write().configure_surface(width, height);
+        if !ok {
+            tracing::warn!("[WGPU] ignored invalid surface configure {width}x{height}");
+        }
+        ok
+    }
+
+    pub fn preview_set_lifecycle(&self, background: bool, width: u32, height: u32) -> bool {
+        let mut hold = self.frame_hold.write();
+        if background {
+            hold.on_background();
+            true
+        } else {
+            hold.on_resume(width, height)
+        }
+    }
+
+    pub fn seek_coalescer(&self) -> &SeekCoalescer {
+        &self.seek_coalescer
+    }
+
+    pub fn decoder_pool(&self) -> &DecoderPool {
+        &self.decoder_pool
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn preview_render_or_hold_last(
+        &self,
+        clip_id: ClipId,
+        source_rgba8: Option<&[u8]>,
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        bypass_color_grade: bool,
+        frame_index: u32,
+    ) -> FfiResult<Option<PreviewFrameOutput>> {
+        let decoded = if let Some(bytes) = source_rgba8 {
+            let rendered = self.render_preview_frame_linear(
+                clip_id,
+                bytes,
+                src_w,
+                src_h,
+                dst_w,
+                dst_h,
+                bypass_color_grade,
+                frame_index,
+            )?;
+            Some(rendered)
+        } else {
+            None
+        };
+
+        let mut hold = self.frame_hold.write();
+        let Some(img) = hold.resolve_frame(decoded) else {
+            tracing::debug!("[WGPU] no decoded or cached frame available for clip {clip_id}");
+            return Ok(None);
+        };
+        let histogram = compute_histogram_linear(img, 1);
+        *self.last_histogram.write() = histogram.clone();
+        Ok(Some(PreviewFrameOutput {
+            width: img.width,
+            height: img.height,
+            rgba8: img.to_rgba8_srgb(),
+            histogram,
+        }))
     }
 
     pub fn load_project(&self, path: &Path, format: SerializationFormat) -> FfiResult<ProjectSummary> {
@@ -424,9 +621,10 @@ impl EditorSession {
         let clip = Clip::new_video(media_id, TimeUs::from_micros(duration_us));
         let clip_id = clip.id;
         if let Some(path) = source_path {
-            let _ = self
+            let status = self
                 .proxy_manager
                 .register_source(media_id.to_string(), path, width, height);
+            tracing::debug!("[MEDIA] registered proxy source {media_id}: {status:?}");
         }
         self.project
             .write()
@@ -1122,7 +1320,8 @@ impl EditorSession {
 
     pub fn voiceover_finish_to_wav(&self, output_path: &Path) -> FfiResult<i64> {
         let mut rec = self.voiceover.write();
-        let _ = rec.stop_recording();
+        let state = rec.stop_recording();
+        tracing::debug!("[MEDIA] voiceover recording stopped: {state:?}");
         rec.write_wav_file(output_path)?;
         Ok(rec.duration_us())
     }
@@ -1529,7 +1728,7 @@ impl EditorSession {
     // -----------------------------------------------------------------------
 
     #[allow(clippy::too_many_arguments)]
-    pub fn render_preview_frame(
+    fn render_preview_frame_linear(
         &self,
         clip_id: ClipId,
         source_rgba8: &[u8],
@@ -1539,7 +1738,7 @@ impl EditorSession {
         dst_h: u32,
         bypass_color_grade: bool,
         frame_index: u32,
-    ) -> FfiResult<PreviewFrameOutput> {
+    ) -> FfiResult<RgbaImageF32> {
         let src = RgbaImageF32::from_rgba8_srgb(src_w, src_h, source_rgba8)
             .ok_or_else(|| FfiError::InvalidInput("source RGBA8 length mismatch".into()))?;
 
@@ -1584,13 +1783,38 @@ impl EditorSession {
             &[],
         )?;
 
-        *self.last_histogram.write() = rendered.histogram.clone();
+        *self.last_histogram.write() = rendered.histogram;
+        Ok(rendered.image)
+    }
 
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_preview_frame(
+        &self,
+        clip_id: ClipId,
+        source_rgba8: &[u8],
+        src_w: u32,
+        src_h: u32,
+        dst_w: u32,
+        dst_h: u32,
+        bypass_color_grade: bool,
+        frame_index: u32,
+    ) -> FfiResult<PreviewFrameOutput> {
+        let img = self.render_preview_frame_linear(
+            clip_id,
+            source_rgba8,
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            bypass_color_grade,
+            frame_index,
+        )?;
+        let histogram = self.last_histogram.read().clone();
         Ok(PreviewFrameOutput {
-            width: rendered.image.width,
-            height: rendered.image.height,
-            rgba8: rendered.image.to_rgba8_srgb(),
-            histogram: rendered.histogram,
+            width: img.width,
+            height: img.height,
+            rgba8: img.to_rgba8_srgb(),
+            histogram,
         })
     }
 

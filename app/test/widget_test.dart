@@ -8,9 +8,11 @@ import 'package:kadr_studio/features/automontage/automontage_sheet.dart';
 import 'package:kadr_studio/features/color/color_panel.dart';
 import 'package:kadr_studio/features/editor/context_toolbar.dart';
 import 'package:kadr_studio/features/editor/editor_screen.dart';
+import 'package:kadr_studio/features/editor/preview_stage.dart';
 import 'package:kadr_studio/features/export/export_sheet.dart';
 import 'package:kadr_studio/features/ml/ml_models_sheet.dart';
 import 'package:kadr_studio/features/speed/speed_panel.dart';
+import 'package:kadr_studio/features/storage/save_destination_dialog.dart';
 import 'package:kadr_studio/features/timeline/thumbnail_cache.dart';
 import 'package:kadr_studio/features/timeline/timeline_math.dart';
 import 'package:kadr_studio/main.dart';
@@ -369,6 +371,117 @@ void main() {
       bridge.undo();
       await tester.pump();
       expect(bridge.snapshot.mainClips.length, initialCount);
+    });
+
+    testWidgets('save destination dialog returns selected mode and remember flag', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      SaveDestinationChoice? picked;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: Builder(
+              builder: (context) => Scaffold(
+                body: Center(
+                  child: ElevatedButton(
+                    onPressed: () async {
+                      picked = await showProjectSaveDestinationDialog(context);
+                    },
+                    child: const Text('Open'),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+      await tester.tap(find.text('Open'));
+      await tester.pumpAndSettle();
+
+      expect(find.text('Куда сохранить проект?'), findsOneWidget);
+      await tester.tap(find.text('Выбрать папку на устройстве'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Запомнить этот выбор'));
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Готово'));
+      await tester.pumpAndSettle();
+
+      expect(picked, isNotNull);
+      expect(picked!.mode, SaveDestinationKind.externalFolder);
+      expect(picked!.remember, true);
+    });
+
+    testWidgets('export sheet switches export destination live', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: ExportSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('В Галерею / Фото'), findsOneWidget);
+      expect(find.text('Выбрать папку (Файлы)'), findsOneWidget);
+
+      await tester.tap(find.text('Выбрать папку (Файлы)'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.storagePreferences.exportMode, ExportDestinationKind.externalFiles);
+    });
+
+    testWidgets('preview stage displays missing-file overlay with Replace button', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      final missingClip = bridge.snapshot.selectedClip!.copyWith(mediaMissing: true);
+      final snapWithMissing = bridge.snapshot.copyWith(
+        clips: [missingClip, ...bridge.snapshot.clips.where((c) => c.id != missingClip.id)],
+        selectedClipId: missingClip.id,
+      );
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [
+            engineBridgeProvider.overrideWithValue(bridge),
+            currentSnapshotProvider.overrideWithValue(snapWithMissing),
+          ],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: SizedBox(width: 360, height: 500, child: PreviewStage())),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Файл не найден'), findsOneWidget);
+      expect(find.text('Заменить'), findsOneWidget);
+    });
+
+    testWidgets('storage settings sheet updates default preferences', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: StorageSettingsSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      expect(find.text('Хранилище'), findsOneWidget);
+      await tester.tap(find.text('Запомнить этот выбор'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.storagePreferences.rememberProjectChoice, true);
+
+      await tester.tap(find.text('Выбрать папку (Файлы)'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.storagePreferences.exportMode, ExportDestinationKind.externalFiles);
     });
   });
 }

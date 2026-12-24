@@ -81,10 +81,98 @@ pub fn write_atomic(target_path: &Path, bytes: &[u8]) -> Result<(), TimelineErro
     })();
 
     if write_result.is_err() {
-        let _ = fs::remove_file(&tmp_path);
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            eprintln!(
+                "[SAVE] failed to remove temp file '{}': {rm_err}",
+                tmp_path.display()
+            );
+        }
     }
 
     write_result
+}
+
+/// Returns the sibling `.bak` path for a file.
+pub fn backup_path_for(target_path: &Path) -> PathBuf {
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    target_path.with_file_name(format!("{file_name}.bak"))
+}
+
+/// Writes `bytes` atomically with backup rotation:
+/// `tmp -> sync_all() -> (existing file -> .bak via atomic tmp+rename) -> rename(tmp -> target)`.
+pub fn write_atomic_with_backup(target_path: &Path, bytes: &[u8]) -> Result<(), TimelineError> {
+    if let Some(parent) = target_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent).map_err(|e| TimelineError::Io(e.to_string()))?;
+        }
+    }
+
+    let file_name = target_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("project");
+    let tmp_path = target_path.with_file_name(format!(".{file_name}.{}.tmp", Uuid::new_v4()));
+
+    let write_tmp = (|| -> Result<(), TimelineError> {
+        let mut file = File::create(&tmp_path).map_err(|e| TimelineError::Io(e.to_string()))?;
+        file.write_all(bytes)
+            .map_err(|e| TimelineError::Io(e.to_string()))?;
+        file.sync_all()
+            .map_err(|e| TimelineError::Io(e.to_string()))?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_tmp {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            eprintln!(
+                "[SAVE] failed to remove temp file '{}': {rm_err}",
+                tmp_path.display()
+            );
+        }
+        return Err(err);
+    }
+
+    if target_path.exists() {
+        let bak_path = backup_path_for(target_path);
+        let bak_tmp = target_path.with_file_name(format!(".{file_name}.{}.bak.tmp", Uuid::new_v4()));
+        let bak_result = (|| -> Result<(), TimelineError> {
+            fs::copy(target_path, &bak_tmp).map_err(|e| TimelineError::Io(e.to_string()))?;
+            let bak_file = File::open(&bak_tmp).map_err(|e| TimelineError::Io(e.to_string()))?;
+            bak_file
+                .sync_all()
+                .map_err(|e| TimelineError::Io(e.to_string()))?;
+            drop(bak_file);
+            fs::rename(&bak_tmp, &bak_path).map_err(|e| TimelineError::Io(e.to_string()))?;
+            Ok(())
+        })();
+        if let Err(bak_err) = bak_result {
+            eprintln!(
+                "[SAVE] failed to rotate backup '{}': {bak_err}",
+                bak_path.display()
+            );
+            if let Err(rm_err) = fs::remove_file(&bak_tmp) {
+                eprintln!(
+                    "[SAVE] failed to remove temp backup file '{}': {rm_err}",
+                    bak_tmp.display()
+                );
+            }
+        }
+    }
+
+    if let Err(err) = fs::rename(&tmp_path, target_path) {
+        if let Err(rm_err) = fs::remove_file(&tmp_path) {
+            eprintln!(
+                "[SAVE] failed to remove temp file '{}': {rm_err}",
+                tmp_path.display()
+            );
+        }
+        return Err(TimelineError::Io(err.to_string()));
+    }
+
+    Ok(())
 }
 
 /// Saves a project atomically using the chosen format.
@@ -151,21 +239,44 @@ pub struct RecoveryLoad {
 }
 
 /// Loads a project with automatic crash recovery:
-/// - If a valid autosave exists and is strictly newer (by `modified_at_epoch_ms`) than the main file,
-///   or if the main file is missing/corrupt, returns the autosave with `recovered_from_autosave = true`.
-/// - If the autosave is corrupted, gracefully falls back to the main project file.
+/// - If a valid autosave exists and is newer than (or equal to) the main file, or if the main
+///   file is missing/corrupt, returns the autosave with `recovered_from_autosave = true`.
+/// - If both main and autosave are missing or corrupt, falls back to `.bak` returning
+///   `recovered_from_autosave = true`.
+/// - If the autosave is corrupted, gracefully falls back to the main project file (or `.bak`).
 pub fn load_for_recovery(
     project_path: &Path,
     format: SerializationFormat,
 ) -> Result<Option<RecoveryLoad>, TimelineError> {
     let autosave_path = autosave_path_for(project_path);
+    let bak_path = backup_path_for(project_path);
+
     let main_project = if project_path.exists() {
-        load_project(project_path, format).ok()
+        match load_project(project_path, format) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!(
+                    "[SAVE] main project corrupt/unreadable at '{}': {e}; checking recovery files",
+                    project_path.display()
+                );
+                None
+            }
+        }
     } else {
         None
     };
+
     let autosave_project = if autosave_path.exists() {
-        load_project(&autosave_path, format).ok()
+        match load_project(&autosave_path, format) {
+            Ok(p) => Some(p),
+            Err(e) => {
+                eprintln!(
+                    "[SAVE] autosave corrupt/unreadable at '{}': {e}",
+                    autosave_path.display()
+                );
+                None
+            }
+        }
     } else {
         None
     };
@@ -192,7 +303,29 @@ pub fn load_for_recovery(
             project: main,
             recovered_from_autosave: false,
         })),
-        (None, None) => Ok(None),
+        (None, None) => {
+            if bak_path.exists() {
+                match load_project(&bak_path, format) {
+                    Ok(bak) => {
+                        eprintln!(
+                            "[SAVE] recovered project from backup '{}'",
+                            bak_path.display()
+                        );
+                        return Ok(Some(RecoveryLoad {
+                            project: bak,
+                            recovered_from_autosave: true,
+                        }));
+                    }
+                    Err(e) => {
+                        eprintln!(
+                            "[SAVE] backup corrupt/unreadable at '{}': {e}",
+                            bak_path.display()
+                        );
+                    }
+                }
+            }
+            Ok(None)
+        }
     }
 }
 

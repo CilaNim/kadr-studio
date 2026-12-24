@@ -333,4 +333,27 @@ class AppStrings {
         AutoMontageStage.complete => t('Готово', 'Done'),
         AutoMontageStage.cancelled => t('Отменено', 'Cancelled'),
       };
+
+  // Storage & "Where to Save?"
+  String get whereToSaveProject => t('Куда сохранить проект?', 'Where to save project?');
+  String get whereToSaveExport => t('Куда сохранить видео?', 'Where to save video?');
+  String get appInternalStorage => t('Память приложения', 'App storage');
+  String get appInternalSub => t('Быстро, надёжно и работает офлайн', 'Fast, reliable, works offline');
+  String get pickDeviceFolder => t('Выбрать папку на устройстве', 'Choose device folder');
+  String get pickDeviceFolderSub => t('Копия проекта в выбранной папке (Файлы / SAF)', 'Save a copy to Files / device folder');
+  String get rememberChoice => t('Запомнить этот выбор', 'Remember this choice');
+  String get storageSettings => t('Хранилище', 'Storage');
+  String get saveToGallery => t('В Галерею / Фото', 'Gallery / Photos');
+  String get saveToFiles => t('Выбрать папку (Файлы)', 'Choose folder (Files)');
+  String get saveProject => t('Сохранить', 'Save');
+  String get saveAs => t('Сохранить как...', 'Save as...');
+  String get changeFolder => t('Выбрать другую папку', 'Choose another folder');
+  String get missingFileTitle => t('Файл не найден', 'File missing');
+  String get missingFileSub => t('Исходник перемещён или удалён', 'Source media was moved or removed');
+  String get defaultProjectDest => t('Сохранение проектов', 'Project save location');
+  String get defaultExportDest => t('Сохранение экспорта', 'Export destination');
+  String get noFolderSelected => t('Папка не выбрана', 'No folder selected');
+  String get clearFolder => t('Сбросить папку', 'Clear folder');
+  String get savedToGallery => t('Сохранено в Галерею / Фото', 'Saved to Gallery / Photos');
+  String get savedToFiles => t('Сохранено в Файлы', 'Saved to Files');
 }

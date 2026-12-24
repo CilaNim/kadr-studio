@@ -7,15 +7,16 @@ pub mod error;
 pub mod keyframes;
 pub mod model;
 pub mod speed;
+pub mod storage;
 pub mod time;
 
 pub use autosave::{
-    autosave_path_for, discard_recovery, export_template, from_json_bytes, from_json_str,
-    from_msgpack_bytes, has_recovery_file, instantiate_template, load_for_recovery, load_project,
-    save_autosave_atomic, save_project_atomic, template_from_json, template_from_msgpack,
-    template_to_json, template_to_msgpack, to_json_bytes, to_json_string, to_msgpack_bytes,
-    write_atomic, AutosaveScheduler, ProjectTemplate, RecoveryLoad, SerializationFormat,
-    TemplateSlotBinding, DEFAULT_AUTOSAVE_INTERVAL_MS,
+    autosave_path_for, backup_path_for, discard_recovery, export_template, from_json_bytes,
+    from_json_str, from_msgpack_bytes, has_recovery_file, instantiate_template, load_for_recovery,
+    load_project, save_autosave_atomic, save_project_atomic, template_from_json,
+    template_from_msgpack, template_to_json, template_to_msgpack, to_json_bytes, to_json_string,
+    to_msgpack_bytes, write_atomic, write_atomic_with_backup, AutosaveScheduler, ProjectTemplate,
+    RecoveryLoad, SerializationFormat, TemplateSlotBinding, DEFAULT_AUTOSAVE_INTERVAL_MS,
 };
 pub use commands::{
     CommandStack, TimelineCommand, TrimEdge, DEFAULT_UNDO_DEPTH, MIN_UNDO_DEPTH,
@@ -39,6 +40,11 @@ pub use model::{
 pub use speed::{
     SpeedConfig, SpeedControlPoint, SpeedPreset, MAX_CURVE_POINTS, MAX_SPEED, MIN_CURVE_POINTS,
     MIN_SPEED, SPEED_STEP,
+};
+pub use storage::{
+    ExportDestinationMode, ExternalFolderTarget, PickerOutcome, ProjectStore, ResolvedMediaPath,
+    SaveDestinationMode, SaveReport, StoragePicker, StoragePreferences, MEDIA_DIR_NAME,
+    PROJECTS_DIR_NAME, PROJECT_COVER_FILENAME, STORAGE_PREFS_FILENAME,
 };
 pub use time::{RationalFps, TimeUs, FREEZE_FRAME_DURATION_US, MICROS_PER_SEC};
 
@@ -975,5 +981,265 @@ mod tests {
             )
             .unwrap();
         assert!(proj.main_track.clips[1].source_in_us <= proj.main_track.clips[1].source_out_us);
+    }
+
+    struct MockStoragePicker {
+        folder_outcome: PickerOutcome<ExternalFolderTarget>,
+        doc_outcome: PickerOutcome<String>,
+        sync_error: Option<String>,
+    }
+
+    impl StoragePicker for MockStoragePicker {
+        fn pick_project_folder(&self) -> PickerOutcome<ExternalFolderTarget> {
+            self.folder_outcome.clone()
+        }
+
+        fn pick_export_document(
+            &self,
+            _suggested_name: &str,
+            _mime_type: &str,
+        ) -> PickerOutcome<String> {
+            self.doc_outcome.clone()
+        }
+
+        fn export_project_copy(
+            &self,
+            _local_project_dir: &std::path::Path,
+            _target: &ExternalFolderTarget,
+        ) -> Result<(), TimelineError> {
+            match &self.sync_error {
+                Some(msg) => Err(TimelineError::Io(msg.clone())),
+                None => Ok(()),
+            }
+        }
+
+        fn export_video_to_gallery(
+            &self,
+            _local_video: &std::path::Path,
+            _album_name: &str,
+        ) -> Result<String, TimelineError> {
+            Ok("gallery://video/1".to_string())
+        }
+
+        fn export_video_to_files(
+            &self,
+            _local_video: &std::path::Path,
+            _suggested_name: &str,
+        ) -> PickerOutcome<String> {
+            self.doc_outcome.clone()
+        }
+    }
+
+    #[test]
+    fn atomic_backup_save_and_corrupt_main_recovery() {
+        let dir = std::env::temp_dir().join(format!("kadr_bak_test_{}", uuid::Uuid::new_v4()));
+        let proj_dir = ProjectStore::project_dir(&dir, "proj-123");
+        let prefs = StoragePreferences::default();
+
+        let mut p1 = sample_project();
+        p1.name = "Version 1".to_string();
+        p1.modified_at_epoch_ms = 1_000;
+        let report1 = ProjectStore::save_project_two_tier(
+            &p1,
+            &proj_dir,
+            SerializationFormat::Json,
+            Some(b"cover-v1"),
+            &prefs,
+            None,
+        )
+        .expect("save v1");
+        assert!(report1.local_path.is_file());
+        assert!(!report1.external_synced);
+        assert!(report1.cover_warning.is_none());
+
+        // Second save rotates v1 into .bak.
+        let mut p2 = p1.clone();
+        p2.name = "Version 2".to_string();
+        p2.modified_at_epoch_ms = 2_000;
+        ProjectStore::save_project_two_tier(
+            &p2,
+            &proj_dir,
+            SerializationFormat::Json,
+            None,
+            &prefs,
+            None,
+        )
+        .expect("save v2");
+
+        let bak_path = ProjectStore::backup_file_path(&proj_dir, SerializationFormat::Json);
+        assert!(bak_path.is_file());
+
+        // Corrupt primary project file -> load falls back cleanly to .bak (v1).
+        std::fs::write(&report1.local_path, b"{not valid json").expect("corrupt main");
+        let (recovered, from_bak) =
+            ProjectStore::load_project_with_bak_fallback(&proj_dir, SerializationFormat::Json)
+                .expect("recover from bak");
+        assert!(from_bak);
+        assert_eq!(recovered.name, "Version 1");
+
+        // load_for_recovery also falls back cleanly to .bak when main is corrupt and no autosave exists.
+        let rec = load_for_recovery(&report1.local_path, SerializationFormat::Json)
+            .expect("load_for_recovery")
+            .expect("recovered state");
+        assert!(rec.recovered_from_autosave);
+        assert_eq!(rec.project.name, "Version 1");
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn save_project_two_tier_cover_failure_is_non_fatal() {
+        let dir = std::env::temp_dir().join(format!("kadr_cover_test_{}", uuid::Uuid::new_v4()));
+        let proj_dir = ProjectStore::project_dir(&dir, "proj-cover");
+        let cover_path = ProjectStore::cover_file_path(&proj_dir);
+        // Place a directory where cover.jpg belongs so rename fails deterministically.
+        std::fs::create_dir_all(&cover_path).expect("create blocking dir");
+
+        let proj = sample_project();
+        let report = ProjectStore::save_project_two_tier(
+            &proj,
+            &proj_dir,
+            SerializationFormat::MsgPack,
+            Some(b"fake-jpeg"),
+            &StoragePreferences::default(),
+            None,
+        )
+        .expect("project save must succeed despite cover failure");
+        assert!(report.local_path.is_file());
+        assert!(report.cover_warning.is_some());
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn storage_preferences_roundtrip_app_internal_and_external_folder() {
+        let dir = std::env::temp_dir().join(format!("kadr_prefs_test_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).expect("create dir");
+
+        let defaults = StoragePreferences::load(&dir);
+        assert_eq!(defaults.project_mode, SaveDestinationMode::AppInternal);
+        assert_eq!(defaults.export_mode, ExportDestinationMode::GalleryPhotos);
+        assert!(!defaults.remember_project_choice);
+
+        let internal_prefs = StoragePreferences {
+            project_mode: SaveDestinationMode::AppInternal,
+            export_mode: ExportDestinationMode::GalleryPhotos,
+            remember_project_choice: true,
+            remember_export_choice: true,
+        };
+        let path = internal_prefs.save(&dir).expect("save internal prefs");
+        assert_eq!(StoragePreferences::load(&dir), internal_prefs);
+
+        let external_prefs = StoragePreferences {
+            project_mode: SaveDestinationMode::ExternalFolder(ExternalFolderTarget {
+                uri_or_bookmark: "content://tree/primary%3AKadrProjects".to_string(),
+                display_name: "KadrProjects".to_string(),
+            }),
+            export_mode: ExportDestinationMode::ExternalFiles,
+            remember_project_choice: true,
+            remember_export_choice: false,
+        };
+        external_prefs.save(&dir).expect("save external prefs");
+        assert_eq!(StoragePreferences::load(&dir), external_prefs);
+
+        // Corrupt current prefs file -> recovers previous internal_prefs from .bak.
+        std::fs::write(&path, b"corrupt-json").expect("corrupt prefs");
+        assert_eq!(StoragePreferences::load(&dir), internal_prefs);
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn storage_picker_cancelled_unavailable_and_sync_failure_non_fatal() {
+        let dir = std::env::temp_dir().join(format!("kadr_picker_test_{}", uuid::Uuid::new_v4()));
+        let proj_dir = ProjectStore::project_dir(&dir, "proj-ext");
+
+        let cancelled_picker = MockStoragePicker {
+            folder_outcome: PickerOutcome::Cancelled,
+            doc_outcome: PickerOutcome::Cancelled,
+            sync_error: Some("SAF permission revoked".to_string()),
+        };
+        assert_eq!(
+            cancelled_picker.pick_project_folder(),
+            PickerOutcome::Cancelled
+        );
+        assert_eq!(
+            cancelled_picker.pick_export_document("clip.mp4", "video/mp4"),
+            PickerOutcome::Cancelled
+        );
+
+        let unavailable_picker = MockStoragePicker {
+            folder_outcome: PickerOutcome::Unavailable("no picker".to_string()),
+            doc_outcome: PickerOutcome::Unavailable("no picker".to_string()),
+            sync_error: None,
+        };
+        assert!(matches!(
+            unavailable_picker.pick_project_folder(),
+            PickerOutcome::Unavailable(_)
+        ));
+        assert!(matches!(
+            unavailable_picker.export_video_to_files(&proj_dir.join("out.mp4"), "out.mp4"),
+            PickerOutcome::Unavailable(_)
+        ));
+
+        let ext_prefs = StoragePreferences {
+            project_mode: SaveDestinationMode::ExternalFolder(ExternalFolderTarget {
+                uri_or_bookmark: "bookmark-xyz".to_string(),
+                display_name: "SDCard".to_string(),
+            }),
+            export_mode: ExportDestinationMode::ExternalFiles,
+            remember_project_choice: true,
+            remember_export_choice: true,
+        };
+        let proj = sample_project();
+        let report = ProjectStore::save_project_two_tier(
+            &proj,
+            &proj_dir,
+            SerializationFormat::Json,
+            None,
+            &ext_prefs,
+            Some(&cancelled_picker),
+        )
+        .expect("external sync failure must not abort local save");
+        assert!(report.local_path.is_file());
+        assert!(!report.external_synced);
+        assert!(report.external_warning.is_some());
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
+    }
+
+    #[test]
+    fn project_store_relative_media_import_resolve_and_missing_detection() {
+        let dir = std::env::temp_dir().join(format!("kadr_media_test_{}", uuid::Uuid::new_v4()));
+        let src_file = dir.join("source.MP4");
+        std::fs::create_dir_all(&dir).expect("create temp root");
+        std::fs::write(&src_file, b"mp4-sample-bytes").expect("write source");
+
+        let proj_dir = ProjectStore::project_dir(&dir, "../escape/proj-42");
+        assert!(proj_dir.ends_with("escapeproj-42"));
+
+        let rel = ProjectStore::import_media_to_project(&src_file, &proj_dir, "asset_01")
+            .expect("import media");
+        assert_eq!(rel, "media/asset_01.mp4");
+
+        let resolved = ProjectStore::resolve_media_path(&proj_dir, &rel);
+        match resolved {
+            ResolvedMediaPath::Available(p) => assert!(p.is_file()),
+            ResolvedMediaPath::Missing { .. } => panic!("expected available media path"),
+        }
+
+        // Deleted file resolves to Missing.
+        assert!(matches!(
+            ProjectStore::resolve_media_path(&proj_dir, "media/deleted_clip.mp4"),
+            ResolvedMediaPath::Missing { .. }
+        ));
+
+        // Traversal attempt resolves to Missing.
+        assert!(matches!(
+            ProjectStore::resolve_media_path(&proj_dir, "../secret.txt"),
+            ResolvedMediaPath::Missing { .. }
+        ));
+
+        std::fs::remove_dir_all(&dir).expect("cleanup");
     }
 }

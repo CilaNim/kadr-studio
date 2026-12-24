@@ -233,13 +233,27 @@ impl ModelManager {
         let tmp_dest = self.models_dir.join(format!("{}.tmp", entry.filename));
 
         if let Err(err) = copy_file_streaming(src, &tmp_dest) {
-            let _ = fs::remove_file(&tmp_dest);
+            if let Err(rm_err) = fs::remove_file(&tmp_dest) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "[MEDIA] Failed to clean temp model '{}': {rm_err}",
+                        tmp_dest.display()
+                    );
+                }
+            }
             return Err(err);
         }
 
         // Re-verify staged file to guard against concurrent mutation.
         if let Err(err) = verify_model_file(&tmp_dest, &entry.expected_sha256) {
-            let _ = fs::remove_file(&tmp_dest);
+            if let Err(rm_err) = fs::remove_file(&tmp_dest) {
+                if rm_err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "[MEDIA] Failed to clean temp model '{}': {rm_err}",
+                        tmp_dest.display()
+                    );
+                }
+            }
             return Err(err);
         }
 

@@ -27,16 +27,17 @@ use engine_timeline::{
     AspectRatio, AudioTrackKind, BlendMode, CanvasBackground, CanvasConfig, ChromaKeyConfig,
     ClipId, ColorAdjust, ColorGrade, CutoutConfig, Easing, FxConfig, HslConfig, KeyframeProperty,
     KeyframeValue, MaskConfig, MediaId, OverlayTrackKind, ProjectTemplate, RationalFps, RgbCurves,
-    SerializationFormat, SpeedConfig, SpeedPreset, TemplateSlotBinding, TextStyleConfig, TrackId,
-    Transform, TransitionConfig, TransitionType, TrimEdge, VoiceChangerPreset,
+    SaveReport, SerializationFormat, SpeedConfig, SpeedPreset, StoragePreferences,
+    TemplateSlotBinding, TextStyleConfig, TrackId, Transform, TransitionConfig, TransitionType,
+    TrimEdge, VoiceChangerPreset,
 };
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use crate::error::FfiError;
 use crate::session::{
-    EditorSession, MemoryTrimReport, PreviewFrameOutput, ProjectSummary, SessionConfig,
-    UndoRedoState,
+    EditorSession, MediaStatusEntry, MemoryTrimReport, PreviewFrameOutput, ProjectSummary,
+    RecoveryLoadSummary, SessionConfig, UndoRedoState,
 };
 
 /// Handle wrapper suitable for FFI / Dart `flutter_rust_bridge` opaque objects.
@@ -161,6 +162,96 @@ pub fn project_instantiate_template(
     bindings: Vec<TemplateSlotBinding>,
 ) -> Result<ProjectSummary, String> {
     handle.map(handle.inner.load_from_template(&template, &bindings))
+}
+
+// ---------------------------------------------------------------------------
+// Storage Preferences, Two-Tier Backup Save/Recovery & Media Status
+// ---------------------------------------------------------------------------
+
+pub fn storage_get_preferences(handle: &SessionHandle) -> StoragePreferences {
+    handle.inner.storage_get_preferences()
+}
+
+pub fn storage_set_preferences(
+    handle: &SessionHandle,
+    prefs: StoragePreferences,
+) -> Result<String, String> {
+    let saved = handle.map(handle.inner.storage_set_preferences(prefs))?;
+    Ok(saved.to_string_lossy().to_string())
+}
+
+pub fn project_save_with_backup(
+    handle: &SessionHandle,
+    project_dir: String,
+    format: SerializationFormat,
+    cover_bytes: Option<Vec<u8>>,
+) -> Result<SaveReport, String> {
+    handle.map(handle.inner.project_save_with_backup(
+        Path::new(&project_dir),
+        format,
+        cover_bytes.as_deref(),
+    ))
+}
+
+pub fn project_load_with_recovery(
+    handle: &SessionHandle,
+    project_dir: String,
+    format: SerializationFormat,
+) -> Result<RecoveryLoadSummary, String> {
+    handle.map(
+        handle
+            .inner
+            .project_load_with_recovery(Path::new(&project_dir), format),
+    )
+}
+
+pub fn project_check_media_status(
+    handle: &SessionHandle,
+    project_dir: String,
+    refs: Vec<(Option<MediaId>, String)>,
+) -> Vec<MediaStatusEntry> {
+    handle
+        .inner
+        .project_check_media_status(Path::new(&project_dir), &refs)
+}
+
+pub fn preview_configure_surface(handle: &SessionHandle, width: u32, height: u32) -> bool {
+    handle.inner.preview_configure_surface(width, height)
+}
+
+pub fn preview_set_lifecycle(
+    handle: &SessionHandle,
+    background: bool,
+    width: u32,
+    height: u32,
+) -> bool {
+    handle
+        .inner
+        .preview_set_lifecycle(background, width, height)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn preview_render_or_hold_last(
+    handle: &SessionHandle,
+    clip_id: ClipId,
+    source_rgba8: Option<Vec<u8>>,
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    bypass_color_grade: bool,
+    frame_index: u32,
+) -> Result<Option<PreviewFrameOutput>, String> {
+    handle.map(handle.inner.preview_render_or_hold_last(
+        clip_id,
+        source_rgba8.as_deref(),
+        src_w,
+        src_h,
+        dst_w,
+        dst_h,
+        bypass_color_grade,
+        frame_index,
+    ))
 }
 
 // ---------------------------------------------------------------------------

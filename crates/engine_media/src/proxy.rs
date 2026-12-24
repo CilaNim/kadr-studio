@@ -265,7 +265,9 @@ impl ProxyManager {
         for (idx, frame) in frames.iter().enumerate() {
             let scaled = frame.downscale_rgba(target_w, target_h)?;
             muxer.write_video_sample(&scaled.data)?;
-            let _ = self.mark_generating(media_id, (idx + 1) as f32 / total);
+            if let Err(err) = self.mark_generating(media_id, (idx + 1) as f32 / total) {
+                eprintln!("[MEDIA] Failed to update proxy progress for '{media_id}': {err}");
+            }
         }
         muxer.finish()?;
         self.mark_ready(media_id, &proxy_path, target_w, target_h)?;
@@ -292,7 +294,14 @@ impl ProxyManager {
         let rec = self.records.write().remove(media_id)?;
         if delete_proxy_file {
             if let ProxyStatus::Ready { ref path, .. } = rec.status {
-                let _ = std::fs::remove_file(path);
+                if let Err(err) = std::fs::remove_file(path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "[MEDIA] Failed to remove proxy '{}': {err}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
         Some(rec)
@@ -421,7 +430,9 @@ impl ReverseCacheManager {
 
         for (i, frame) in frames.iter().rev().enumerate() {
             muxer.write_video_sample(&frame.data)?;
-            let _ = self.update_progress(segment_id, (i + 1) as f32 / total);
+            if let Err(err) = self.update_progress(segment_id, (i + 1) as f32 / total) {
+                eprintln!("[MEDIA] Failed to update reverse progress for '{segment_id}': {err}");
+            }
         }
         muxer.finish()?;
         self.complete_segment(segment_id, &out_path, frames.len(), duration_us)?;
@@ -431,7 +442,14 @@ impl ReverseCacheManager {
     pub fn remove_segment(&self, segment_id: &str) -> Option<ReverseSegmentStatus> {
         let status = self.segments.write().remove(segment_id)?;
         if let ReverseSegmentStatus::Ready { ref path, .. } = status {
-            let _ = std::fs::remove_file(path);
+            if let Err(err) = std::fs::remove_file(path) {
+                if err.kind() != std::io::ErrorKind::NotFound {
+                    eprintln!(
+                        "[MEDIA] Failed to remove reverse segment '{}': {err}",
+                        path.display()
+                    );
+                }
+            }
         }
         Some(status)
     }
@@ -440,7 +458,14 @@ impl ReverseCacheManager {
         let mut map = self.segments.write();
         for status in map.values() {
             if let ReverseSegmentStatus::Ready { ref path, .. } = status {
-                let _ = std::fs::remove_file(path);
+                if let Err(err) = std::fs::remove_file(path) {
+                    if err.kind() != std::io::ErrorKind::NotFound {
+                        eprintln!(
+                            "[MEDIA] Failed to remove reverse segment '{}': {err}",
+                            path.display()
+                        );
+                    }
+                }
             }
         }
         map.clear();

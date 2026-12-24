@@ -114,6 +114,162 @@ impl VideoFrame {
         Self::new(width, height, pts_us, PixelFormat::LinearF16, data)
     }
 
+    /// Constructs a tightly packed `Rgba8` frame from a strided source buffer.
+    pub fn from_rgba8_strided(
+        width: u32,
+        height: u32,
+        row_stride: usize,
+        pts_us: i64,
+        data: &[u8],
+    ) -> MediaResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(MediaError::InvalidFrame(
+                "frame width and height must be > 0".into(),
+            ));
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let row_bytes = w
+            .checked_mul(4)
+            .ok_or_else(|| MediaError::InvalidFrame("RGBA8 row bytes overflow".into()))?;
+        let required = required_strided_plane_len(row_bytes, h, row_stride, "RGBA8")?;
+        if data.len() < required {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided RGBA8 buffer too small: need at least {required} bytes, got {}",
+                data.len()
+            )));
+        }
+
+        let total = row_bytes
+            .checked_mul(h)
+            .ok_or_else(|| MediaError::InvalidFrame("RGBA8 byte size overflow".into()))?;
+        let mut packed = Vec::with_capacity(total);
+        for y in 0..h {
+            let start = y * row_stride;
+            packed.extend_from_slice(&data[start..start + row_bytes]);
+        }
+        Self::new_rgba8(width, height, pts_us, packed)
+    }
+
+    /// Constructs a tightly packed `Nv12` frame from separate strided Y and interleaved UV planes.
+    pub fn from_nv12_strided(
+        width: u32,
+        height: u32,
+        y_stride: usize,
+        uv_stride: usize,
+        pts_us: i64,
+        y_plane: &[u8],
+        uv_plane: &[u8],
+    ) -> MediaResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(MediaError::InvalidFrame(
+                "frame width and height must be > 0".into(),
+            ));
+        }
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(MediaError::InvalidFrame(
+                "NV12 requires even width and height".into(),
+            ));
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let uv_h = h / 2;
+
+        let req_y = required_strided_plane_len(w, h, y_stride, "NV12 Y")?;
+        if y_plane.len() < req_y {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided NV12 Y plane too small: need at least {req_y} bytes, got {}",
+                y_plane.len()
+            )));
+        }
+        let req_uv = required_strided_plane_len(w, uv_h, uv_stride, "NV12 UV")?;
+        if uv_plane.len() < req_uv {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided NV12 UV plane too small: need at least {req_uv} bytes, got {}",
+                uv_plane.len()
+            )));
+        }
+
+        let total = PixelFormat::Nv12.expected_byte_len(width, height)?;
+        let mut packed = Vec::with_capacity(total);
+        for y in 0..h {
+            let start = y * y_stride;
+            packed.extend_from_slice(&y_plane[start..start + w]);
+        }
+        for y in 0..uv_h {
+            let start = y * uv_stride;
+            packed.extend_from_slice(&uv_plane[start..start + w]);
+        }
+        Self::new_nv12(width, height, pts_us, packed)
+    }
+
+    /// Converts strided planar YUV420p (`Y`, `U`, `V` planes) into a compact `PixelFormat::Nv12` frame.
+    #[allow(clippy::too_many_arguments)]
+    pub fn from_yuv420p_strided(
+        width: u32,
+        height: u32,
+        y_stride: usize,
+        u_stride: usize,
+        v_stride: usize,
+        pts_us: i64,
+        y_plane: &[u8],
+        u_plane: &[u8],
+        v_plane: &[u8],
+    ) -> MediaResult<Self> {
+        if width == 0 || height == 0 {
+            return Err(MediaError::InvalidFrame(
+                "frame width and height must be > 0".into(),
+            ));
+        }
+        if !width.is_multiple_of(2) || !height.is_multiple_of(2) {
+            return Err(MediaError::InvalidFrame(
+                "YUV420p requires even width and height".into(),
+            ));
+        }
+        let w = width as usize;
+        let h = height as usize;
+        let chroma_w = w / 2;
+        let chroma_h = h / 2;
+
+        let req_y = required_strided_plane_len(w, h, y_stride, "YUV420p Y")?;
+        if y_plane.len() < req_y {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided YUV420p Y plane too small: need at least {req_y} bytes, got {}",
+                y_plane.len()
+            )));
+        }
+        let req_u = required_strided_plane_len(chroma_w, chroma_h, u_stride, "YUV420p U")?;
+        if u_plane.len() < req_u {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided YUV420p U plane too small: need at least {req_u} bytes, got {}",
+                u_plane.len()
+            )));
+        }
+        let req_v = required_strided_plane_len(chroma_w, chroma_h, v_stride, "YUV420p V")?;
+        if v_plane.len() < req_v {
+            return Err(MediaError::InvalidFrame(format!(
+                "strided YUV420p V plane too small: need at least {req_v} bytes, got {}",
+                v_plane.len()
+            )));
+        }
+
+        let total = PixelFormat::Nv12.expected_byte_len(width, height)?;
+        let mut packed = Vec::with_capacity(total);
+        for y in 0..h {
+            let start = y * y_stride;
+            packed.extend_from_slice(&y_plane[start..start + w]);
+        }
+        for y in 0..chroma_h {
+            let u_start = y * u_stride;
+            let v_start = y * v_stride;
+            for x in 0..chroma_w {
+                packed.push(u_plane[u_start + x]);
+                packed.push(v_plane[v_start + x]);
+            }
+        }
+        Self::new_nv12(width, height, pts_us, packed)
+    }
+
     /// Size of the raw pixel payload in bytes.
     pub fn byte_len(&self) -> usize {
         self.data.len()
@@ -229,6 +385,31 @@ impl VideoFrame {
 
         Self::new_rgba8(dst_w, dst_h, self.pts_us, out)
     }
+}
+
+/// Computes minimum required buffer length for a strided 2D image plane.
+/// Accepts either stride-padded last rows (`rows * stride`) or tight last rows (`(rows - 1) * stride + row_bytes`).
+fn required_strided_plane_len(
+    row_bytes: usize,
+    rows: usize,
+    stride: usize,
+    label: &str,
+) -> MediaResult<usize> {
+    if rows == 0 {
+        return Err(MediaError::InvalidFrame(format!(
+            "{label} plane row count must be > 0"
+        )));
+    }
+    if stride < row_bytes {
+        return Err(MediaError::InvalidFrame(format!(
+            "{label} stride ({stride}) is smaller than row width in bytes ({row_bytes})"
+        )));
+    }
+    let full_rows = rows.saturating_sub(1);
+    full_rows
+        .checked_mul(stride)
+        .and_then(|offset| offset.checked_add(row_bytes))
+        .ok_or_else(|| MediaError::InvalidFrame(format!("{label} plane size overflow")))
 }
 
 /// Computes integer dimensions fitting within `(max_w, max_h)` while preserving aspect ratio.

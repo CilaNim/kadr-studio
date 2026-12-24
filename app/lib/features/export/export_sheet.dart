@@ -17,6 +17,9 @@ class ExportSheet extends ConsumerStatefulWidget {
 
 class _ExportSheetState extends ConsumerState<ExportSheet> {
   ExportSettings _settings = const ExportSettings();
+  ExportDestinationKind _destination = ExportDestinationKind.galleryPhotos;
+  bool _destinationInitialized = false;
+  bool _handedOffToDestination = false;
 
   static const List<int> _fpsOptions = [24, 25, 30, 50, 60];
 
@@ -25,11 +28,28 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
     final snap = ref.watch(currentSnapshotProvider);
     final strings = ref.watch(stringsProvider);
     final bridge = ref.read(engineBridgeProvider);
+    if (!_destinationInitialized) {
+      _destination = snap.storagePreferences.exportMode;
+      _destinationInitialized = true;
+    }
     final progress = snap.exportProgress;
+    if (progress.completed && !_handedOffToDestination && progress.outputPath != null) {
+      _handedOffToDestination = true;
+      final outPath = progress.outputPath!;
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted) {
+          bridge.exportToDestination(
+            destination: _destination,
+            localPath: outPath,
+            suggestedName: outPath,
+          );
+        }
+      });
+    }
     final estMb = _settings.estimateSizeMb(snap.totalDurationUs);
 
     return SafeArea(
-      child: Padding(
+      child: SingleChildScrollView(
         padding: const EdgeInsets.fromLTRB(18, 12, 18, 20),
         child: Column(
           mainAxisSize: MainAxisSize.min,
@@ -176,6 +196,65 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
                 ],
               ),
             ),
+            // Where to save export destination
+            const SizedBox(height: 12),
+            Text(strings.whereToSaveExport, style: const TextStyle(color: KadrColors.textSecondary, fontSize: 12)),
+            const SizedBox(height: 6),
+            Row(
+              children: [
+                Expanded(
+                  child: ChoiceChip(
+                    label: Text(
+                      strings.saveToGallery,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    selected: _destination == ExportDestinationKind.galleryPhotos,
+                    selectedColor: KadrColors.accentYellow,
+                    labelStyle: TextStyle(
+                      color: _destination == ExportDestinationKind.galleryPhotos
+                          ? KadrColors.canvas
+                          : KadrColors.textPrimary,
+                    ),
+                    onSelected: progress.running
+                        ? null
+                        : (_) {
+                            setState(() => _destination = ExportDestinationKind.galleryPhotos);
+                            bridge.setStoragePreferences(
+                              snap.storagePreferences.copyWith(exportMode: ExportDestinationKind.galleryPhotos),
+                            );
+                          },
+                  ),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: ChoiceChip(
+                    label: Text(
+                      strings.saveToFiles,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
+                      style: const TextStyle(fontSize: 11.5),
+                    ),
+                    selected: _destination == ExportDestinationKind.externalFiles,
+                    selectedColor: KadrColors.accentCyan,
+                    labelStyle: TextStyle(
+                      color: _destination == ExportDestinationKind.externalFiles
+                          ? KadrColors.canvas
+                          : KadrColors.textPrimary,
+                    ),
+                    onSelected: progress.running
+                        ? null
+                        : (_) {
+                            setState(() => _destination = ExportDestinationKind.externalFiles);
+                            bridge.setStoragePreferences(
+                              snap.storagePreferences.copyWith(exportMode: ExportDestinationKind.externalFiles),
+                            );
+                          },
+                  ),
+                ),
+              ],
+            ),
             const SizedBox(height: 14),
             if (progress.running || progress.completed || progress.cancelled) ...[
               LinearProgressIndicator(
@@ -224,12 +303,10 @@ class _ExportSheetState extends ConsumerState<ExportSheet> {
                   padding: const EdgeInsets.symmetric(vertical: 14),
                 ),
                 onPressed: () {
+                  final suggested = 'kadr_${snap.activeProjectId}_${_settings.resolution.label}.mp4';
+                  _handedOffToDestination = false;
                   bridge.resetExportProgress();
-                  bridge.startExport(
-                    _settings.copyWith(
-                      outputPath: 'kadr_${snap.activeProjectId}_${_settings.resolution.label}.mp4',
-                    ),
-                  );
+                  bridge.startExport(_settings.copyWith(outputPath: suggested));
                 },
                 child: Text(strings.startExport, style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 15)),
               ),

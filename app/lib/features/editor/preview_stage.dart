@@ -1,6 +1,7 @@
 import 'dart:math' as math;
 import 'dart:ui' as ui;
 
+import 'package:file_picker/file_picker.dart';
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
 
@@ -307,6 +308,47 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                               ),
                             // Active Text & Sticker overlay clips at current playhead
                             ..._buildActiveOverlays(snap),
+                            // Missing source media overlay with one-tap Replace
+                            if (selected != null && selected.mediaMissing)
+                              Container(
+                                color: Colors.black.withOpacity(0.76),
+                                padding: const EdgeInsets.all(16),
+                                child: Center(
+                                  child: Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      const Icon(Icons.broken_image_outlined, color: KadrColors.accentYellow, size: 34),
+                                      const SizedBox(height: 8),
+                                      Text(
+                                        strings.missingFileTitle,
+                                        style: const TextStyle(fontWeight: FontWeight.w700, fontSize: 14),
+                                      ),
+                                      const SizedBox(height: 4),
+                                      Text(
+                                        strings.missingFileSub,
+                                        textAlign: TextAlign.center,
+                                        style: const TextStyle(color: KadrColors.textSecondary, fontSize: 11.5),
+                                      ),
+                                      const SizedBox(height: 12),
+                                      FilledButton.icon(
+                                        style: FilledButton.styleFrom(
+                                          backgroundColor: KadrColors.accentYellow,
+                                          foregroundColor: KadrColors.canvas,
+                                        ),
+                                        onPressed: () async {
+                                          final res = await FilePicker.platform.pickFiles(type: FileType.media);
+                                          if (res == null || res.files.isEmpty) return;
+                                          final f = res.files.first;
+                                          await bridge.replaceSelectedMedia(f.path ?? f.name, f.name);
+                                          await bridge.checkMissingMedia();
+                                        },
+                                        icon: const Icon(Icons.swap_horiz_rounded, size: 17),
+                                        label: Text(strings.replace, style: const TextStyle(fontWeight: FontWeight.w700)),
+                                      ),
+                                    ],
+                                  ),
+                                ),
+                              ),
                             // Mask dark outside scrim + contour guide
                             if (showMaskOverlay)
                               CustomPaint(

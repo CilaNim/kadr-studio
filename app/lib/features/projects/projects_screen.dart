@@ -7,6 +7,7 @@ import '../../core/models.dart';
 import '../../core/theme.dart';
 import '../automontage/automontage_sheet.dart';
 import '../editor/editor_screen.dart';
+import '../storage/save_destination_dialog.dart';
 import '../timeline/timeline_math.dart';
 
 class ProjectsScreen extends ConsumerStatefulWidget {
@@ -27,7 +28,22 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
       builder: (ctx) => _NewProjectDialog(controller: controller, strings: strings),
     );
     if (ratio == null || !mounted) return;
-    await ref.read(engineBridgeProvider).createProject(controller.text, ratio: ratio);
+    final bridge = ref.read(engineBridgeProvider);
+    final prefs = ref.read(currentSnapshotProvider).storagePreferences;
+    if (!prefs.rememberProjectChoice) {
+      final choice = await showProjectSaveDestinationDialog(context);
+      if (!mounted) return;
+      if (choice != null) {
+        await bridge.setStoragePreferences(
+          prefs.copyWith(
+            projectMode: choice.mode,
+            rememberProjectChoice: choice.remember,
+          ),
+        );
+      }
+    }
+    if (!mounted) return;
+    await bridge.createProject(controller.text, ratio: ratio);
     if (!mounted) return;
     Navigator.of(context).push(
       MaterialPageRoute<void>(builder: (_) => const EditorScreen()),
@@ -59,6 +75,11 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
           ],
         ),
         actions: [
+          IconButton(
+            tooltip: strings.storageSettings,
+            icon: const Icon(Icons.storage_rounded, size: 20, color: KadrColors.textSecondary),
+            onPressed: () => showStorageSettingsSheet(context),
+          ),
           TextButton(
             onPressed: () {
               ref.read(localeProvider.notifier).state =

@@ -10,6 +10,7 @@ import '../color/color_panel.dart';
 import '../export/export_sheet.dart';
 import '../overlay/overlay_panel.dart';
 import '../speed/speed_panel.dart';
+import '../storage/save_destination_dialog.dart';
 import '../timeline/timeline_widget.dart';
 import 'context_toolbar.dart';
 import 'preview_stage.dart';
@@ -242,11 +243,65 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
       EditorPanel.none => const ContextToolbar(),
     };
 
-    return Scaffold(
+    return PopScope(
+      onPopInvokedWithResult: (didPop, _) {
+        if (didPop) {
+          bridge.onExitEditor();
+        }
+      },
+      child: Scaffold(
       backgroundColor: KadrColors.canvas,
       body: SafeArea(
         child: Column(
           children: [
+            // Save / storage notice banner
+            if (snap.saveNotice != null)
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                color: snap.saveNotice!.isWarning ? const Color(0xFF3B2810) : const Color(0xFF132C20),
+                child: Row(
+                  children: [
+                    Icon(
+                      snap.saveNotice!.isWarning ? Icons.warning_amber_rounded : Icons.check_circle_outline_rounded,
+                      size: 16,
+                      color: snap.saveNotice!.isWarning ? KadrColors.accentYellow : KadrColors.success,
+                    ),
+                    const SizedBox(width: 6),
+                    Expanded(
+                      child: Text(
+                        strings.isRu ? snap.saveNotice!.messageRu : snap.saveNotice!.messageEn,
+                        style: const TextStyle(fontSize: 11.5),
+                      ),
+                    ),
+                    if (snap.saveNotice!.canChangeFolder) ...[
+                      TextButton(
+                        style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6), minimumSize: Size.zero),
+                        onPressed: () {
+                          bridge.clearSaveNotice();
+                          bridge.saveProjectWithDestination(mode: SaveDestinationKind.externalFolder);
+                        },
+                        child: Text(strings.changeFolder, style: const TextStyle(fontSize: 10.5, color: KadrColors.accentYellow)),
+                      ),
+                      TextButton(
+                        style: TextButton.styleFrom(padding: const EdgeInsets.symmetric(horizontal: 6), minimumSize: Size.zero),
+                        onPressed: () {
+                          bridge.clearSaveNotice();
+                          bridge.setStoragePreferences(
+                            snap.storagePreferences.copyWith(projectMode: SaveDestinationKind.appInternal),
+                          );
+                        },
+                        child: Text(strings.appInternalStorage, style: const TextStyle(fontSize: 10.5, color: KadrColors.accentCyan)),
+                      ),
+                    ],
+                    IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints(),
+                      icon: const Icon(Icons.close_rounded, size: 16, color: KadrColors.textSecondary),
+                      onPressed: bridge.clearSaveNotice,
+                    ),
+                  ],
+                ),
+              ),
             // Top bar
             Container(
               height: 48,
@@ -258,8 +313,13 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
               child: Row(
                 children: [
                   IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
                     icon: const Icon(Icons.arrow_back_ios_new_rounded, size: 18),
-                    onPressed: () => Navigator.of(context).maybePop(),
+                    onPressed: () async {
+                      await bridge.onExitEditor();
+                      if (context.mounted) Navigator.of(context).maybePop();
+                    },
                   ),
                   InkWell(
                     onTap: _showAspectPicker,
@@ -284,12 +344,34 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
                     ),
                   ),
                   const Spacer(),
+                  GestureDetector(
+                    onLongPress: () async {
+                      final choice = await showProjectSaveDestinationDialog(context);
+                      if (choice != null) {
+                        await bridge.saveProjectWithDestination(
+                          mode: choice.mode,
+                          remember: choice.remember,
+                        );
+                      }
+                    },
+                    child: IconButton(
+                      padding: EdgeInsets.zero,
+                      constraints: const BoxConstraints.tightFor(width: 34, height: 34),
+                      tooltip: strings.saveProject,
+                      icon: const Icon(Icons.save_outlined, size: 20, color: KadrColors.textSecondary),
+                      onPressed: () => bridge.saveProjectWithDestination(),
+                    ),
+                  ),
                   IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
                     tooltip: strings.autoMontage,
                     icon: const Icon(Icons.auto_awesome_rounded, size: 20, color: KadrColors.accentYellow),
                     onPressed: _openAutoMontageSheet,
                   ),
                   IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
                     tooltip: strings.undo,
                     icon: Icon(
                       Icons.undo_rounded,
@@ -299,6 +381,8 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
                     onPressed: snap.canUndo ? bridge.undo : null,
                   ),
                   IconButton(
+                    padding: EdgeInsets.zero,
+                    constraints: const BoxConstraints.tightFor(width: 34, height: 34),
                     tooltip: strings.redo,
                     icon: Icon(
                       Icons.redo_rounded,
@@ -312,7 +396,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
                     style: FilledButton.styleFrom(
                       backgroundColor: KadrColors.accentYellow,
                       foregroundColor: KadrColors.canvas,
-                      padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+                      padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
                       minimumSize: const Size(0, 32),
                     ),
                     onPressed: _openExportSheet,
@@ -360,6 +444,7 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
             ),
           ],
         ),
+      ),
       ),
     );
   }

@@ -57,6 +57,12 @@ class KadrEngineBridge {
       switch (call.method) {
         case 'onSaveNow':
           await persistStateNow();
+        case 'onRefreshPreview':
+          await _syncNativePlayback(
+            _snapshot.playheadUs,
+            playing: _snapshot.isPlaying,
+            forceSeek: true,
+          );
         case 'onTrimMemory':
           final level = (call.arguments as int?) ?? 0;
           await persistStateNow();
@@ -171,9 +177,248 @@ class KadrEngineBridge {
 
   void _scheduleAutosave() {
     _saveDebounceTimer?.cancel();
-    _saveDebounceTimer = Timer(const Duration(milliseconds: 600), () {
+    _saveDebounceTimer = Timer(const Duration(milliseconds: 3500), () {
       persistStateNow();
     });
+  }
+
+  Future<void> loadStoragePreferences() async {
+    try {
+      final raw = await _storageChannel.invokeMethod<String>('loadPreferences');
+      if (raw == null || raw.isEmpty) return;
+      final map = jsonDecode(raw) as Map<String, dynamic>;
+      _emit(_snapshot.copyWith(storagePreferences: StoragePreferences.fromJson(map)));
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } catch (e) {
+      debugPrint('[SAVE] loadPreferences failed: $e');
+    }
+  }
+
+  Future<void> setStoragePreferences(StoragePreferences prefs) async {
+    _emit(_snapshot.copyWith(storagePreferences: prefs));
+    try {
+      await _storageChannel.invokeMethod<bool>(
+        'savePreferences',
+        {'json': jsonEncode(prefs.toJson())},
+      );
+    } on MissingPluginException {
+      // Headless / widget test environment.
+    } catch (e) {
+      debugPrint('[SAVE] savePreferences failed: $e');
+    }
+  }
+
+  Future<({String status, String? uri, String? displayName, String? message})>
+      pickProjectFolder() async {
+    try {
+      final map = await _storageChannel.invokeMethod<Map<Object?, Object?>>('pickProjectFolder');
+      if (map == null) {
+        return (status: 'cancelled', uri: null, displayName: null, message: null);
+      }
+      final status = (map['status'] as String?) ?? 'cancelled';
+      return (
+        status: status,
+        uri: map['uri'] as String?,
+        displayName: map['display_name'] as String?,
+        message: map['message'] as String?,
+      );
+    } on MissingPluginException {
+      return (status: 'unavailable', uri: null, displayName: null, message: 'Picker unavailable');
+    } catch (e) {
+      debugPrint('[PICKER] pickProjectFolder failed: $e');
+      return (status: 'unavailable', uri: null, displayName: null, message: e.toString());
+    }
+  }
+
+  void clearSaveNotice() {
+    _emit(_snapshot.copyWith(clearSaveNotice: true));
+  }
+
+  Future<void> onExitEditor() async {
+    await persistStateNow();
+    if (_snapshot.storagePreferences.projectMode == SaveDestinationKind.externalFolder &&
+        (_snapshot.storagePreferences.externalFolderUri?.isNotEmpty ?? false)) {
+      await _exportProjectCopyToExternal();
+    }
+  }
+
+  Future<void> saveProjectWithDestination({
+    SaveDestinationKind? mode,
+    bool remember = false,
+  }) async {
+    final targetMode = mode ?? _snapshot.storagePreferences.projectMode;
+    var prefs = _snapshot.storagePreferences.copyWith(
+      projectMode: targetMode,
+      rememberProjectChoice: remember ? true : _snapshot.storagePreferences.rememberProjectChoice,
+    );
+
+    if (targetMode == SaveDestinationKind.externalFolder) {
+      final picked = await pickProjectFolder();
+      if (picked.status == 'cancelled') return;
+      if (picked.status == 'unavailable' || picked.uri == null) {
+        await persistStateNow();
+        _emit(_snapshot.copyWith(
+          saveNotice: const SaveNotice(
+            messageRu: 'Папка недоступна — проект сохранён в память приложения',
+            messageEn: 'Folder unavailable — saved in app storage',
+            isWarning: true,
+            canChangeFolder: true,
+          ),
+        ));
+        return;
+      }
+      prefs = prefs.copyWith(
+        externalFolderUri: picked.uri,
+        externalFolderName: picked.displayName ?? 'Folder',
+      );
+    }
+
+    await setStoragePreferences(prefs);
+    await persistStateNow();
+
+    if (prefs.projectMode == SaveDestinationKind.externalFolder &&
+        (prefs.externalFolderUri?.isNotEmpty ?? false)) {
+      await _exportProjectCopyToExternal();
+    } else {
+      _emit(_snapshot.copyWith(
+        saveNotice: const SaveNotice(
+          messageRu: 'Проект сохранён в память приложения',
+          messageEn: 'Saved in app storage',
+        ),
+      ));
+    }
+  }
+
+  Future<void> _exportProjectCopyToExternal() async {
+    final uri = _snapshot.storagePreferences.externalFolderUri;
+    if (uri == null || uri.isEmpty) return;
+    final manifestJson = jsonEncode({
+      'version': 1,
+      'project_id': _snapshot.activeProjectId,
+      'project_name': _snapshot.activeProjectName,
+      'aspect_ratio': _snapshot.aspectRatio.name,
+      'fps': _snapshot.fps,
+      'clips': _snapshot.clips.map(_clipToMap).toList(),
+    });
+    final mediaPaths = _snapshot.clips
+        .map((c) => c.mediaRef)
+        .where((p) => p.isNotEmpty)
+        .toSet()
+        .toList();
+    try {
+      final map = await _storageChannel.invokeMethod<Map<Object?, Object?>>(
+        'exportProjectToTree',
+        {
+          'uri': uri,
+          'project_name': _snapshot.activeProjectName,
+          'manifest_json': manifestJson,
+          'media_paths': mediaPaths,
+        },
+      );
+      final status = (map?['status'] as String?) ?? 'unavailable';
+      if (status == 'ok') {
+        final refreshed = map?['bookmark'] as String?;
+        if (refreshed != null && refreshed.isNotEmpty) {
+          await setStoragePreferences(
+            _snapshot.storagePreferences.copyWith(externalFolderUri: refreshed),
+          );
+        }
+        _emit(_snapshot.copyWith(
+          saveNotice: SaveNotice(
+            messageRu: 'Сохранено в «${_snapshot.storagePreferences.externalFolderName ?? 'папку'}»',
+            messageEn: 'Saved to "${_snapshot.storagePreferences.externalFolderName ?? 'folder'}"',
+          ),
+        ));
+      } else {
+        debugPrint('[PICKER] exportProjectToTree returned $status: ${map?['message']}');
+        _emit(_snapshot.copyWith(
+          saveNotice: const SaveNotice(
+            messageRu: 'Не удалось обновить копию в папке — локальная версия сохранена',
+            messageEn: 'Could not update external folder — local copy is safe',
+            isWarning: true,
+            canChangeFolder: true,
+          ),
+        ));
+      }
+    } on MissingPluginException {
+      // Headless / test environment.
+    } catch (e) {
+      debugPrint('[PICKER] exportProjectToTree failed: $e');
+    }
+  }
+
+  Future<({String status, String? message})> exportToDestination({
+    required ExportDestinationKind destination,
+    required String localPath,
+    required String suggestedName,
+  }) async {
+    try {
+      final method = destination == ExportDestinationKind.galleryPhotos
+          ? 'saveExportToGallery'
+          : 'saveExportToFiles';
+      final map = await _storageChannel.invokeMethod<Map<Object?, Object?>>(
+        method,
+        {
+          'local_path': localPath,
+          'display_name': suggestedName,
+          'suggested_name': suggestedName,
+          'mime_type': 'video/mp4',
+        },
+      );
+      final status = (map?['status'] as String?) ?? 'cancelled';
+      if (status == 'saved') {
+        _emit(_snapshot.copyWith(
+          saveNotice: SaveNotice(
+            messageRu: destination == ExportDestinationKind.galleryPhotos
+                ? 'Видео сохранено в Галерею / Фото'
+                : 'Видео сохранено в Файлы',
+            messageEn: destination == ExportDestinationKind.galleryPhotos
+                ? 'Saved to Gallery / Photos'
+                : 'Saved to Files',
+          ),
+        ));
+      } else if (status == 'unavailable') {
+        _emit(_snapshot.copyWith(
+          saveNotice: SaveNotice(
+            messageRu: 'Не удалось сохранить видео: ${map?['message'] ?? 'недоступно'}',
+            messageEn: 'Could not save video: ${map?['message'] ?? 'unavailable'}',
+            isWarning: true,
+          ),
+        ));
+      }
+      return (status: status, message: map?['message'] as String?);
+    } on MissingPluginException {
+      return (status: 'unavailable', message: 'Native storage unavailable');
+    } catch (e) {
+      debugPrint('[PICKER] exportToDestination failed: $e');
+      return (status: 'unavailable', message: e.toString());
+    }
+  }
+
+  Future<void> checkMissingMedia() async {
+    bool changed = false;
+    final updated = <TimelineClip>[];
+    for (final clip in _snapshot.clips) {
+      if (clip.mediaRef.isEmpty || clip.mediaRef.startsWith('sfx://') || clip.mediaRef.startsWith('assets/')) {
+        updated.add(clip);
+        continue;
+      }
+      try {
+        final exists = await _storageChannel.invokeMethod<bool>(
+          'fileExists',
+          {'path': clip.mediaRef},
+        );
+        final missing = exists == false;
+        if (missing != clip.mediaMissing) changed = true;
+        updated.add(clip.copyWith(mediaMissing: missing));
+      } on MissingPluginException {
+        updated.add(clip);
+      }
+    }
+    if (changed) {
+      _emit(_snapshot.copyWith(clips: updated));
+    }
   }
 
   Future<void> persistStateNow() async {
@@ -201,6 +446,7 @@ class KadrEngineBridge {
   Future<void> restorePersistedState() async {
     if (_restoredOnce) return;
     _restoredOnce = true;
+    await loadStoragePreferences();
     try {
       final raw = await _storageChannel.invokeMethod<String>('loadState');
       if (raw == null || raw.isEmpty) return;
@@ -230,6 +476,7 @@ class KadrEngineBridge {
         clips: restoredClips,
         selectedClipId: selId ?? restoredClips.first.id,
       ));
+      await checkMissingMedia();
       await _syncNativePlayback(playhead, playing: false, forceSeek: true);
     } on MissingPluginException {
       // Headless / widget test environment.
@@ -616,10 +863,10 @@ class KadrEngineBridge {
             'muted': muted,
             'playing': playing,
           });
-          final ready = ok == true;
-          hasNativeFrame.value = ready;
-          if (!ready) {
-            debugPrint('KadrPreview: loadVideo returned false for ${activeVideo.mediaRef}');
+          if (ok == true) {
+            hasNativeFrame.value = true;
+          } else {
+            debugPrint('[DECODER] loadVideo returned false for ${activeVideo.mediaRef}');
           }
         } else if (playing) {
           if (forceSeek) {
@@ -645,8 +892,8 @@ class KadrEngineBridge {
       } on MissingPluginException {
         hasNativeFrame.value = false;
       } on PlatformException catch (e) {
-        hasNativeFrame.value = false;
-        debugPrint('KadrPreview: kadr/media_codec sync failed: ${e.message}');
+        // Hold-Last-Valid-Frame: keep previous valid frame visible on transient decoder error.
+        debugPrint('[DECODER] kadr/media_codec sync failed: ${e.message}');
       }
     } else {
       hasNativeFrame.value = false;
@@ -795,7 +1042,7 @@ class KadrEngineBridge {
       try {
         final probed = await _mediaChannel.invokeMethod<Map<Object?, Object?>>(
           'importAndProbe',
-          {'uri': mediaRef},
+          {'uri': mediaRef, 'project_id': _snapshot.activeProjectId},
         );
         if (probed != null) {
           final p = probed['path'] as String?;

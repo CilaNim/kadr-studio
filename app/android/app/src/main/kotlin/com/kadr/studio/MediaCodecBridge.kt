@@ -39,6 +39,10 @@ class MediaCodecBridge(
     private var videoPlayer: MediaPlayer? = null
     private var currentVideoPath: String? = null
     private var videoPrepared = false
+    private var videoDurationMs = 0
+    private var pendingSeekMs: Int? = null
+    private var seekInFlight = false
+    private var errorRetryCount = 0
     private val cancelRequested = AtomicBoolean(false)
 
     fun createPreviewSurfaceTexture(): Long {
@@ -60,11 +64,11 @@ class MediaCodecBridge(
     }
 
     /**
-     * Copies `content://` URIs into `cacheDir/kadr_media` so native decoders and Rust
-     * (`std::fs`) can open them directly, and probes duration and dimensions.
+     * Copies `content://` URIs into persistent `filesDir/projects/<projectId>/media`
+     * so native decoders and Rust (`std::fs`) can open them safely across restarts.
      */
-    fun importAndProbeMedia(uriString: String): Map<String, Any> {
-        val localFile = resolveToCacheFile(uriString)
+    fun importAndProbeMedia(uriString: String, projectId: String = "default"): Map<String, Any> {
+        val (localFile, relativePath) = resolveToPersistentFile(uriString, projectId)
         var durationUs = 0L
         var width = 0
         var height = 0
@@ -83,25 +87,28 @@ class MediaCodecBridge(
                 .extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)
                 ?.toIntOrNull() ?: 0
         } catch (e: Exception) {
-            Log.e("KadrMedia", "MediaMetadataRetriever failed for ${localFile.absolutePath}: ${e.message}", e)
+            Log.e("[DECODER]", "MediaMetadataRetriever failed for ${localFile.absolutePath}: ${e.message}", e)
         } finally {
             runCatching { retriever.release() }
         }
 
         return mapOf(
             "path" to localFile.absolutePath,
+            "relative_path" to relativePath,
             "duration_us" to durationUs,
             "width" to width,
             "height" to height,
         )
     }
 
-    private fun resolveToCacheFile(uriString: String): File {
+    private fun resolveToPersistentFile(uriString: String, projectId: String = "default"): Pair<File, String> {
         if (!uriString.startsWith("content://")) {
             val cleaned = uriString.removePrefix("file://")
-            return File(cleaned)
+            val f = File(cleaned)
+            return f to f.name
         }
-        val cacheDir = File(context.cacheDir, "kadr_media").apply { mkdirs() }
+        val safeProj = projectId.replace(Regex("[^a-zA-Z0-9._-]"), "_").ifBlank { "default" }
+        val mediaDir = File(context.filesDir, "projects/$safeProj/media").apply { mkdirs() }
         val uri = Uri.parse(uriString)
         val mime = runCatching { context.contentResolver.getType(uri) }.getOrNull()
         val ext = when {
@@ -122,9 +129,10 @@ class MediaCodecBridge(
             .digest(uriString.toByteArray())
             .joinToString("") { "%02x".format(it) }
             .take(16)
-        val target = File(cacheDir, "$hash.$ext")
+        val fileName = "$hash.$ext"
+        val target = File(mediaDir, fileName)
         if (target.exists() && target.length() > 0L) {
-            return target
+            return target to "media/$fileName"
         }
         try {
             val input = context.contentResolver.openInputStream(uri)
@@ -132,13 +140,14 @@ class MediaCodecBridge(
             input.use { src ->
                 FileOutputStream(target).use { dst ->
                     src.copyTo(dst)
+                    dst.fd.sync()
                 }
             }
         } catch (e: Exception) {
-            Log.e("KadrMedia", "Failed to copy content URI $uriString to cache: ${e.message}", e)
+            Log.e("[MEDIA]", "Failed to copy content URI $uriString to persistent dir: ${e.message}", e)
             runCatching { target.delete() }
         }
-        return target
+        return target to "media/$fileName"
     }
 
     /**
@@ -158,7 +167,7 @@ class MediaCodecBridge(
             return false
         }
         val resolvedPath = if (path.startsWith("content://")) {
-            resolveToCacheFile(path).absolutePath
+            resolveToPersistentFile(path).first.absolutePath
         } else {
             path.removePrefix("file://")
         }
@@ -203,7 +212,29 @@ class MediaCodecBridge(
                 )
                 setSurface(surface)
                 setDataSource(resolvedPath)
+                setOnErrorListener { _, what, extra ->
+                    Log.e("[DECODER]", "MediaPlayer error what=$what extra=$extra for $resolvedPath")
+                    if (errorRetryCount < 1) {
+                        errorRetryCount++
+                        // Keep previewSurface alive (Hold-Last-Valid-Frame) and reset/retry safely.
+                        releaseVideoPlayer()
+                        loadVideo(resolvedPath, positionMs, targetSpeed, targetVol, muted, false)
+                    } else {
+                        releaseVideoPlayer()
+                    }
+                    true
+                }
+                setOnSeekCompleteListener { player ->
+                    seekInFlight = false
+                    val next = pendingSeekMs
+                    pendingSeekMs = null
+                    if (next != null) {
+                        seekInternal(player, next)
+                    }
+                }
                 prepare()
+                videoDurationMs = maxOf(0, duration)
+                errorRetryCount = 0
                 setVolume(targetVol, targetVol)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                     val params = PlaybackParams().setSpeed(targetSpeed)
@@ -290,16 +321,35 @@ class MediaCodecBridge(
     }
 
     private fun seekInternal(mp: MediaPlayer, positionMs: Int) {
-        val safeMs = maxOf(0, positionMs)
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            mp.seekTo(safeMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+        val safeMs = if (videoDurationMs > 0) {
+            positionMs.coerceIn(0, videoDurationMs)
         } else {
-            mp.seekTo(safeMs)
+            maxOf(0, positionMs)
+        }
+        if (seekInFlight) {
+            pendingSeekMs = safeMs
+            return
+        }
+        seekInFlight = true
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                mp.seekTo(safeMs.toLong(), MediaPlayer.SEEK_CLOSEST)
+            } else {
+                mp.seekTo(safeMs)
+                seekInFlight = false
+            }
+        } catch (e: Exception) {
+            seekInFlight = false
+            Log.e("KadrMedia", "[DECODER] seekTo failed ($safeMs ms): ${e.message}", e)
         }
     }
 
     private fun releaseVideoPlayer() {
+        // Hold-Last-Valid-Frame: keep previewSurface intact across seeks, pauses, and errors.
         videoPrepared = false
+        videoDurationMs = 0
+        pendingSeekMs = null
+        seekInFlight = false
         currentVideoPath = null
         runCatching { videoPlayer?.stop() }
         runCatching { videoPlayer?.release() }

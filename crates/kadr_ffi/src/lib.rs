@@ -25,10 +25,13 @@ pub use api::{
     ml_download_model, ml_import_local_model, ml_list_models, ml_storage_usage,
     ml_whisper_apply_style, ml_whisper_cancel, ml_whisper_edit_text, ml_whisper_parse_srt,
     ml_whisper_serialize_srt, ml_whisper_transcribe_sync, models_import_offline, models_list,
-    models_status, models_verify, on_trim_memory, preview_composite_blend, preview_render_frame,
-    preview_render_transition, project_create, project_export_template, project_has_recovery,
-    project_instantiate_template, project_load, project_recover, project_save, project_summary,
-    sfx_list_catalog, sfx_synthesize_pcm, sfx_synthesize_wav, subtitles_export_srt_file,
+    models_status, models_verify, on_trim_memory, preview_composite_blend,
+    preview_configure_surface, preview_render_frame, preview_render_or_hold_last,
+    preview_render_transition, preview_set_lifecycle, project_check_media_status, project_create,
+    project_export_template, project_has_recovery, project_instantiate_template, project_load,
+    project_load_with_recovery, project_recover, project_save, project_save_with_backup,
+    project_summary, sfx_list_catalog, sfx_synthesize_pcm, sfx_synthesize_wav,
+    storage_get_preferences, storage_set_preferences, subtitles_export_srt_file,
     subtitles_export_srt_str, subtitles_import_srt_file, subtitles_import_srt_str, text_add_clip,
     timeline_add_audio_track, timeline_add_main_clip, timeline_add_overlay_track,
     timeline_apply_transition_to_all, timeline_delete_clip, timeline_duplicate_clip,
@@ -40,8 +43,9 @@ pub use api::{
 };
 pub use error::{FfiError, FfiResult};
 pub use session::{
-    EditorSession, MemoryTrimReport, PreviewFrameOutput, ProjectSummary, SessionConfig,
-    UndoRedoState, DEFAULT_FRAME_CACHE_BYTES, DEFAULT_SAMPLE_RATE, DEFAULT_THUMBNAIL_CACHE_BYTES,
+    EditorSession, MediaStatusEntry, MemoryTrimReport, PreviewFrameOutput, ProjectSummary,
+    RecoveryLoadSummary, SessionConfig, UndoRedoState, DEFAULT_FRAME_CACHE_BYTES,
+    DEFAULT_SAMPLE_RATE, DEFAULT_THUMBNAIL_CACHE_BYTES,
 };
 
 #[cfg(feature = "frb")]
@@ -604,6 +608,108 @@ mod tests {
             project_summary(&handle).main_clip_count,
             run1.clip_count
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn storage_prefs_backup_recovery_missing_media_and_frame_hold_work() {
+        use engine_timeline::{
+            ExportDestinationMode, ExternalFolderTarget, ProjectStore, SaveDestinationMode,
+            StoragePreferences,
+        };
+
+        let (handle, dir) = test_session("storage_hold");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. StoragePreferences roundtrip (AppInternal -> ExternalFolder).
+        let default_prefs = storage_get_preferences(&handle);
+        assert!(!default_prefs.remember_project_choice);
+        let new_prefs = StoragePreferences {
+            project_mode: SaveDestinationMode::ExternalFolder(ExternalFolderTarget {
+                uri_or_bookmark: "content://tree/demo".into(),
+                display_name: "Movies/Kadr".into(),
+            }),
+            export_mode: ExportDestinationMode::ExternalFiles,
+            remember_project_choice: true,
+            remember_export_choice: true,
+        };
+        let saved_prefs_path = storage_set_preferences(&handle, new_prefs.clone()).unwrap();
+        assert!(std::path::Path::new(&saved_prefs_path).is_file());
+        assert_eq!(storage_get_preferences(&handle), new_prefs);
+
+        // 2. Two-tier atomic save + `.bak` recovery after corrupting primary file.
+        let m = MediaId::new();
+        let clip_id = timeline_add_main_clip(&handle, m, 3_000_000, None, 16, 16, 10).unwrap();
+        let proj_dir = dir.join("projects").join("p1");
+        let report1 = project_save_with_backup(
+            &handle,
+            proj_dir.to_string_lossy().to_string(),
+            SerializationFormat::Json,
+            Some(vec![0xFF, 0xD8, 0xFF, 0xE0]),
+        )
+        .unwrap();
+        assert!(report1.local_path.is_file());
+
+        // Second save creates `.bak` from first valid file.
+        let _ = project_save_with_backup(
+            &handle,
+            proj_dir.to_string_lossy().to_string(),
+            SerializationFormat::Json,
+            None,
+        )
+        .unwrap();
+        let bak_path = ProjectStore::backup_file_path(&proj_dir, SerializationFormat::Json);
+        assert!(bak_path.is_file());
+
+        // Corrupt primary file -> recovery loads `.bak`.
+        std::fs::write(&report1.local_path, b"{corrupt").unwrap();
+        let recovered = project_load_with_recovery(
+            &handle,
+            proj_dir.to_string_lossy().to_string(),
+            SerializationFormat::Json,
+        )
+        .unwrap();
+        assert!(recovered.recovered_from_backup);
+        assert_eq!(recovered.project.main_clip_count, 1);
+
+        // 3. Missing-media detection (present vs missing + traversal rejected).
+        let media_dir = ProjectStore::media_dir(&proj_dir);
+        std::fs::create_dir_all(&media_dir).unwrap();
+        std::fs::write(media_dir.join("ok.mp4"), b"demo").unwrap();
+        let statuses = project_check_media_status(
+            &handle,
+            proj_dir.to_string_lossy().to_string(),
+            vec![
+                (Some(m), "media/ok.mp4".into()),
+                (None, "media/missing.mp4".into()),
+                (None, "../escape.mp4".into()),
+            ],
+        );
+        assert_eq!(statuses.len(), 3);
+        assert!(!statuses[0].missing);
+        assert!(statuses[1].missing);
+        assert!(statuses[2].missing);
+
+        // 4. Surface 0x0 guard & lifecycle background/resume.
+        assert!(preview_configure_surface(&handle, 1280, 720));
+        assert!(!preview_configure_surface(&handle, 0, 720));
+        assert!(!preview_configure_surface(&handle, 1280, 0));
+        assert!(preview_set_lifecycle(&handle, true, 0, 0));
+        assert!(preview_set_lifecycle(&handle, false, 1280, 720));
+
+        // 5. Hold-Last-Valid-Frame preserves prior frame across None/seek.
+        let src = vec![200u8, 100u8, 50u8, 255u8].repeat(4 * 4);
+        let first =
+            preview_render_or_hold_last(&handle, clip_id, Some(src), 4, 4, 4, 4, false, 0)
+                .unwrap()
+                .expect("first rendered frame");
+        assert_eq!(first.rgba8.len(), 64);
+
+        let held = preview_render_or_hold_last(&handle, clip_id, None, 4, 4, 4, 4, false, 1)
+            .unwrap()
+            .expect("held last valid frame");
+        assert_eq!(held.rgba8, first.rgba8);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

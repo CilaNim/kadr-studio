@@ -4,6 +4,7 @@
 pub mod cache;
 pub mod codec;
 pub mod content;
+pub mod decoder_guard;
 pub mod error;
 pub mod export;
 pub mod models;
@@ -26,6 +27,10 @@ pub use content::{
     AssetPackItem, AssetStoreCache, AssetUpdateInfo, AssetsManifest, BatchFontImportReport,
     FontCategory, FontEntry, FontMetadata, InstalledAssetPack, StickerEntry, TitleTemplate,
     MAX_FONT_UNCOMPRESSED_BYTES,
+};
+pub use decoder_guard::{
+    DecodeRecoveryState, DecoderPool, SeekCoalescer, DEFAULT_MAX_DECODE_RETRIES,
+    DEFAULT_MAX_HW_DECODERS,
 };
 pub use error::{MediaError, MediaResult};
 pub use export::{

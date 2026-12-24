@@ -168,6 +168,87 @@ enum SfxPresetId {
 
 enum AssetPackKind { font, lutCube, stickerPack, sfxPack, titlePack }
 
+enum SaveDestinationKind { appInternal, externalFolder }
+
+enum ExportDestinationKind { galleryPhotos, externalFiles }
+
+class StoragePreferences {
+  const StoragePreferences({
+    this.projectMode = SaveDestinationKind.appInternal,
+    this.externalFolderUri,
+    this.externalFolderName,
+    this.exportMode = ExportDestinationKind.galleryPhotos,
+    this.rememberProjectChoice = false,
+    this.rememberExportChoice = false,
+  });
+
+  final SaveDestinationKind projectMode;
+  final String? externalFolderUri;
+  final String? externalFolderName;
+  final ExportDestinationKind exportMode;
+  final bool rememberProjectChoice;
+  final bool rememberExportChoice;
+
+  StoragePreferences copyWith({
+    SaveDestinationKind? projectMode,
+    String? externalFolderUri,
+    String? externalFolderName,
+    bool clearExternalFolder = false,
+    ExportDestinationKind? exportMode,
+    bool? rememberProjectChoice,
+    bool? rememberExportChoice,
+  }) {
+    return StoragePreferences(
+      projectMode: projectMode ?? this.projectMode,
+      externalFolderUri: clearExternalFolder ? null : (externalFolderUri ?? this.externalFolderUri),
+      externalFolderName: clearExternalFolder ? null : (externalFolderName ?? this.externalFolderName),
+      exportMode: exportMode ?? this.exportMode,
+      rememberProjectChoice: rememberProjectChoice ?? this.rememberProjectChoice,
+      rememberExportChoice: rememberExportChoice ?? this.rememberExportChoice,
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'project_mode': projectMode.name,
+        'external_folder_uri': externalFolderUri,
+        'external_folder_name': externalFolderName,
+        'export_mode': exportMode.name,
+        'remember_project_choice': rememberProjectChoice,
+        'remember_export_choice': rememberExportChoice,
+      };
+
+  static StoragePreferences fromJson(Map<String, dynamic> map) {
+    final pMode = map['project_mode'] == SaveDestinationKind.externalFolder.name
+        ? SaveDestinationKind.externalFolder
+        : SaveDestinationKind.appInternal;
+    final eMode = map['export_mode'] == ExportDestinationKind.externalFiles.name
+        ? ExportDestinationKind.externalFiles
+        : ExportDestinationKind.galleryPhotos;
+    return StoragePreferences(
+      projectMode: pMode,
+      externalFolderUri: map['external_folder_uri'] as String?,
+      externalFolderName: map['external_folder_name'] as String?,
+      exportMode: eMode,
+      rememberProjectChoice: map['remember_project_choice'] as bool? ?? false,
+      rememberExportChoice: map['remember_export_choice'] as bool? ?? false,
+    );
+  }
+}
+
+class SaveNotice {
+  const SaveNotice({
+    required this.messageRu,
+    required this.messageEn,
+    this.isWarning = false,
+    this.canChangeFolder = false,
+  });
+
+  final String messageRu;
+  final String messageEn;
+  final bool isWarning;
+  final bool canChangeFolder;
+}
+
 enum AutoMontageStyleKind {
   dynamicReels,
   vlogTalking,
@@ -1107,6 +1188,7 @@ class TimelineClip {
     this.audioKeyframesUs = const [],
     this.waveformPeaks = const [],
     this.isTemplateSlot = false,
+    this.mediaMissing = false,
   });
 
   final String id;
@@ -1137,6 +1219,7 @@ class TimelineClip {
   final List<int> audioKeyframesUs;
   final List<double> waveformPeaks;
   final bool isTemplateSlot;
+  final bool mediaMissing;
 
   bool get autoCutout => cutout.enabled;
 
@@ -1179,6 +1262,7 @@ class TimelineClip {
     List<int>? audioKeyframesUs,
     List<double>? waveformPeaks,
     bool? isTemplateSlot,
+    bool? mediaMissing,
   }) {
     return TimelineClip(
       id: id ?? this.id,
@@ -1210,6 +1294,7 @@ class TimelineClip {
       audioKeyframesUs: audioKeyframesUs ?? this.audioKeyframesUs,
       waveformPeaks: waveformPeaks ?? this.waveformPeaks,
       isTemplateSlot: isTemplateSlot ?? this.isTemplateSlot,
+      mediaMissing: mediaMissing ?? this.mediaMissing,
     );
   }
 }
@@ -1670,6 +1755,8 @@ class EngineSnapshot {
     this.busyActions = const {},
     this.autoMontageProgress = const AutoMontageProgressState(),
     this.lastAutoMontageRequest,
+    this.storagePreferences = const StoragePreferences(),
+    this.saveNotice,
     this.previewTextureId,
     this.lastCommand,
     this.lastError,
@@ -1708,6 +1795,8 @@ class EngineSnapshot {
   final Set<String> busyActions;
   final AutoMontageProgressState autoMontageProgress;
   final AutoMontageRequest? lastAutoMontageRequest;
+  final StoragePreferences storagePreferences;
+  final SaveNotice? saveNotice;
   final int? previewTextureId;
   final String? lastCommand;
   final String? lastError;
@@ -1828,6 +1917,9 @@ class EngineSnapshot {
     Set<String>? busyActions,
     AutoMontageProgressState? autoMontageProgress,
     AutoMontageRequest? lastAutoMontageRequest,
+    StoragePreferences? storagePreferences,
+    SaveNotice? saveNotice,
+    bool clearSaveNotice = false,
     int? previewTextureId,
     String? lastCommand,
     String? lastError,
@@ -1867,6 +1959,8 @@ class EngineSnapshot {
       busyActions: busyActions ?? this.busyActions,
       autoMontageProgress: autoMontageProgress ?? this.autoMontageProgress,
       lastAutoMontageRequest: lastAutoMontageRequest ?? this.lastAutoMontageRequest,
+      storagePreferences: storagePreferences ?? this.storagePreferences,
+      saveNotice: clearSaveNotice ? null : (saveNotice ?? this.saveNotice),
       previewTextureId: previewTextureId ?? this.previewTextureId,
       lastCommand: lastCommand ?? this.lastCommand,
       lastError: clearError ? null : (lastError ?? this.lastError),

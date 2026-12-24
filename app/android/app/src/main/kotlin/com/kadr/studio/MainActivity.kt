@@ -1,17 +1,20 @@
 package com.kadr.studio
 
-import java.io.File
+import android.content.Intent
 import io.flutter.embedding.android.FlutterActivity
 import io.flutter.embedding.engine.FlutterEngine
 import io.flutter.plugin.common.MethodChannel
+import java.io.File
 
 /**
- * Main FlutterActivity wiring hardware codec, low-latency audio, and memory trim bridges.
+ * Main FlutterActivity wiring hardware codec, low-latency audio, persistent storage/SAF picker,
+ * and memory trim bridges.
  */
 class MainActivity : FlutterActivity() {
     private lateinit var engineChannel: MethodChannel
     private lateinit var mediaCodecBridge: MediaCodecBridge
     private lateinit var audioBridge: OboeAudioBridge
+    private lateinit var storagePickerBridge: StoragePickerBridge
     private lateinit var memoryTrimListener: MemoryTrimListener
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -22,6 +25,7 @@ class MainActivity : FlutterActivity() {
         val storageChannel = MethodChannel(messenger, "kadr/storage")
         mediaCodecBridge = MediaCodecBridge(this, flutterEngine.renderer)
         audioBridge = OboeAudioBridge(this)
+        storagePickerBridge = StoragePickerBridge(this)
         memoryTrimListener = MemoryTrimListener { level ->
             runOnUiThread {
                 engineChannel.invokeMethod("onSaveNow", null)
@@ -31,30 +35,62 @@ class MainActivity : FlutterActivity() {
         application.registerComponentCallbacks(memoryTrimListener)
 
         storageChannel.setMethodCallHandler { call, result ->
-            val target = File(filesDir, "kadr_autosave.json")
-            val tmp = File(filesDir, "kadr_autosave.json.tmp")
             when (call.method) {
                 "saveState" -> {
                     val json = call.argument<String>("json")
                     if (json == null) {
                         result.error("INVALID_STATE", "Missing json payload", null)
                     } else {
-                        runCatching {
-                            tmp.writeText(json, Charsets.UTF_8)
-                            if (!tmp.renameTo(target)) {
-                                target.writeText(json, Charsets.UTF_8)
-                                tmp.delete()
-                            }
-                        }.onSuccess {
+                        val ok = storagePickerBridge.saveStateAtomic(json)
+                        if (ok) {
                             result.success(true)
-                        }.onFailure { e ->
-                            result.error("SAVE_FAILED", e.message, null)
+                        } else {
+                            result.error("SAVE_FAILED", "Atomic save failed", null)
                         }
                     }
                 }
                 "loadState" -> {
-                    val content = if (target.exists()) runCatching { target.readText(Charsets.UTF_8) }.getOrNull() else null
-                    result.success(content)
+                    result.success(storagePickerBridge.loadStateWithBackup())
+                }
+                "savePreferences" -> {
+                    val json = call.argument<String>("json") ?: "{}"
+                    result.success(storagePickerBridge.savePreferences(json))
+                }
+                "loadPreferences" -> {
+                    result.success(storagePickerBridge.loadPreferences())
+                }
+                "pickProjectFolder" -> {
+                    storagePickerBridge.pickProjectFolder(result)
+                }
+                "exportProjectToTree" -> {
+                    val uri = call.argument<String>("uri") ?: ""
+                    val projectName = call.argument<String>("project_name") ?: "kadr_project"
+                    val manifest = call.argument<String>("manifest_json") ?: "{}"
+                    @Suppress("UNCHECKED_CAST")
+                    val mediaPaths = call.argument<List<String>>("media_paths") ?: emptyList()
+                    Thread {
+                        val outcome = storagePickerBridge.exportProjectToTree(uri, projectName, manifest, mediaPaths)
+                        runOnUiThread { result.success(outcome) }
+                    }.start()
+                }
+                "saveExportToGallery" -> {
+                    val localPath = call.argument<String>("local_path") ?: ""
+                    val displayName = call.argument<String>("display_name") ?: "kadr_export.mp4"
+                    Thread {
+                        val outcome = storagePickerBridge.saveExportToGallery(localPath, displayName)
+                        runOnUiThread { result.success(outcome) }
+                    }.start()
+                }
+                "saveExportToFiles" -> {
+                    val localPath = call.argument<String>("local_path") ?: ""
+                    val suggestedName = call.argument<String>("suggested_name") ?: "kadr_export.mp4"
+                    val mimeType = call.argument<String>("mime_type") ?: "video/mp4"
+                    storagePickerBridge.saveExportToFiles(localPath, suggestedName, mimeType, result)
+                }
+                "fileExists" -> {
+                    val path = call.argument<String>("path") ?: ""
+                    val cleaned = path.removePrefix("file://")
+                    result.success(cleaned.isNotEmpty() && File(cleaned).exists())
                 }
                 else -> result.notImplemented()
             }
@@ -85,11 +121,12 @@ class MainActivity : FlutterActivity() {
                 }
                 "importAndProbe" -> {
                     val uri = call.argument<String>("uri")
+                    val projectId = call.argument<String>("project_id") ?: "default"
                     if (uri.isNullOrBlank()) {
                         result.error("INVALID_URI", "URI is empty", null)
                     } else {
                         Thread {
-                            val probed = mediaCodecBridge.importAndProbeMedia(uri)
+                            val probed = mediaCodecBridge.importAndProbeMedia(uri, projectId)
                             runOnUiThread { result.success(probed) }
                         }.start()
                     }
@@ -155,6 +192,36 @@ class MainActivity : FlutterActivity() {
                 }
                 else -> result.notImplemented()
             }
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (::storagePickerBridge.isInitialized &&
+            storagePickerBridge.onActivityResult(requestCode, resultCode, data)
+        ) {
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
+    }
+
+    override fun onPause() {
+        if (::engineChannel.isInitialized) {
+            engineChannel.invokeMethod("onSaveNow", null)
+        }
+        if (::mediaCodecBridge.isInitialized) {
+            mediaCodecBridge.pauseVideo()
+        }
+        if (::audioBridge.isInitialized) {
+            audioBridge.pauseAllAudio()
+        }
+        super.onPause()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        if (::engineChannel.isInitialized) {
+            engineChannel.invokeMethod("onRefreshPreview", null)
         }
     }
 
