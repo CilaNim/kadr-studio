@@ -332,11 +332,7 @@ pub(crate) fn downsample_area_luma(
                     count += 1;
                 }
             }
-            *px = if count > 0 {
-                (sum / count).min(255) as u8
-            } else {
-                0
-            };
+            *px = sum.checked_div(count).map_or(0, |v| v.min(255) as u8);
         }
     }
     out

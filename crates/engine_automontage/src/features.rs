@@ -510,7 +510,8 @@ pub fn extract_video_segments(
     }
 
     // Build sorted frame list paired with downsampled luma.
-    let mut analyzed: Vec<(i64, u32, u32, Vec<u8>, Option<f32>)> = source
+    type AnalyzedFrame = (i64, u32, u32, Vec<u8>, Option<f32>);
+    let mut analyzed: Vec<AnalyzedFrame> = source
         .frames
         .iter()
         .filter_map(|f| {
