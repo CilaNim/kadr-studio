@@ -3,7 +3,9 @@ package com.kadr.studio
 import android.annotation.SuppressLint
 import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioFocusRequest
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaPlayer
@@ -33,8 +35,53 @@ class OboeAudioBridge(private val context: Context) {
     private var currentVoiceoverFile: File? = null
     private val activePlayers = mutableMapOf<String, MediaPlayer>()
     private val playerPaths = mutableMapOf<String, String>()
+    private val audioManager = context.getSystemService(Context.AUDIO_SERVICE) as AudioManager
+    private var focusRequest: AudioFocusRequest? = null
+    private val focusListener = AudioManager.OnAudioFocusChangeListener { change ->
+        if (change == AudioManager.AUDIOFOCUS_LOSS ||
+            change == AudioManager.AUDIOFOCUS_LOSS_TRANSIENT
+        ) {
+            pauseAllAudio()
+        }
+    }
+
+    private fun requestAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            if (focusRequest == null) {
+                focusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
+                    .setAudioAttributes(
+                        AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_MOVIE)
+                            .build()
+                    )
+                    .setOnAudioFocusChangeListener(focusListener)
+                    .build()
+            }
+            focusRequest?.let { audioManager.requestAudioFocus(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.requestAudioFocus(
+                focusListener,
+                AudioManager.STREAM_MUSIC,
+                AudioManager.AUDIOFOCUS_GAIN,
+            )
+        }
+    }
+
+    private fun abandonAudioFocus() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            focusRequest?.let { audioManager.abandonAudioFocusRequest(it) }
+        } else {
+            @Suppress("DEPRECATION")
+            audioManager.abandonAudioFocus(focusListener)
+        }
+    }
 
     fun syncAudioTracks(tracks: List<Map<String, Any>>, playing: Boolean) {
+        if (playing && tracks.isNotEmpty()) {
+            requestAudioFocus()
+        }
         val activeIds = mutableSetOf<String>()
         for (entry in tracks) {
             val id = entry["id"] as? String ?: continue
@@ -142,6 +189,7 @@ class OboeAudioBridge(private val context: Context) {
         for (id in ids) {
             releaseSinglePlayer(id)
         }
+        abandonAudioFocus()
     }
 
     private fun resolveToCachePath(uriString: String): String {
