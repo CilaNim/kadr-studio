@@ -483,5 +483,38 @@ void main() {
       await tester.pumpAndSettle();
       expect(bridge.snapshot.storagePreferences.exportMode, ExportDestinationKind.externalFiles);
     });
+
+    test('undo clears dangling selectedClipId when undone clip no longer exists', () async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await bridge.addClip(
+        trackKind: TrackKind.overlay,
+        kind: ClipKind.text,
+        label: 'Temp Title',
+      );
+      final addedId = bridge.snapshot.selectedClipId;
+      expect(addedId, isNotNull);
+      await bridge.undo();
+      expect(bridge.snapshot.selectedClipId, isNull);
+    });
+
+    test('openProject clears selection, undo stack, and running export state', () async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await bridge.addClip(
+        trackKind: TrackKind.overlay,
+        kind: ClipKind.text,
+        label: 'Before Switch',
+      );
+      expect(bridge.snapshot.selectedClipId, isNotNull);
+      expect(bridge.snapshot.canUndo, isTrue);
+
+      final targetId = bridge.snapshot.projects.first.id;
+      await bridge.openProject(targetId);
+      expect(bridge.snapshot.selectedClipId, isNull);
+      expect(bridge.snapshot.canUndo, isFalse);
+      expect(bridge.snapshot.exportProgress.running, isFalse);
+      expect(bridge.snapshot.busyActions, isEmpty);
+    });
   });
 }

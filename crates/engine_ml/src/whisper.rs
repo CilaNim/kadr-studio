@@ -268,6 +268,8 @@ pub fn split_cue_text(
     if trimmed.is_empty() {
         return Vec::new();
     }
+    let max_chars = max_chars.max(1);
+    let max_duration_ms = max_duration_ms.max(1);
     let duration = end_ms.saturating_sub(start_ms).max(1);
     let char_len = trimmed.chars().count();
     if char_len <= max_chars && duration <= max_duration_ms {
@@ -869,5 +871,13 @@ mod tests {
         let loaded = read_srt_file(&file).expect("read");
         assert_eq!(loaded, original);
         let _ = fs::remove_file(&file);
+    }
+
+    #[test]
+    fn split_cue_text_handles_zero_limits_without_panicking() {
+        let parts = split_cue_text("hello world", 0, 1_000, 0, 0);
+        assert!(!parts.is_empty());
+        assert_eq!(parts.first().map(|p| p.0), Some(0));
+        assert_eq!(parts.last().map(|p| p.1), Some(1_000));
     }
 }

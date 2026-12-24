@@ -174,8 +174,9 @@ class MediaCodecBridge(
         val targetVol = if (muted) 0f else volume.coerceIn(0f, 1f)
         val targetSpeed = speed.coerceIn(0.1f, 8.0f)
 
-        if (videoPrepared && currentVideoPath == resolvedPath && videoPlayer != null) {
-            val mp = videoPlayer!!
+        val activePlayer = videoPlayer
+        if (videoPrepared && currentVideoPath == resolvedPath && activePlayer != null) {
+            val mp = activePlayer
             runCatching {
                 mp.setVolume(targetVol, targetVol)
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {

@@ -68,6 +68,10 @@ pub const DEFAULT_FRAME_CACHE_BYTES: usize = 128 * 1024 * 1024;
 pub const DEFAULT_THUMBNAIL_CACHE_BYTES: usize = 32 * 1024 * 1024;
 /// Default sample rate for voiceover recording and audio DSP.
 pub const DEFAULT_SAMPLE_RATE: u32 = 48_000;
+/// Maximum number of parsed 3D LUTs retained in memory at once.
+const MAX_LUT_CACHE_ENTRIES: usize = 32;
+/// Maximum number of waveform mipmaps retained in memory at once.
+const MAX_WAVEFORM_CACHE_ENTRIES: usize = 64;
 
 /// Configuration used to initialize an [`EditorSession`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -289,6 +293,19 @@ impl EditorSession {
         self.autosave.write().mark_dirty(now_ms);
     }
 
+    /// Cancels in-flight background operations and clears per-project volatile caches.
+    fn reset_project_runtime_state(&self) {
+        self.cutout_cancel.store(true, Ordering::Release);
+        self.whisper_cancel.store(true, Ordering::Release);
+        self.automontage_cancel.store(true, Ordering::Release);
+        self.export_cancel.store(true, Ordering::Release);
+        self.commands.write().clear();
+        self.beat_lists.write().clear();
+        self.waveforms.write().clear();
+        *self.automontage_last_request.write() = None;
+        self.frame_hold.write().clear_last_frame();
+    }
+
     // -----------------------------------------------------------------------
     // Project Lifecycle, Persistence, Recovery & Templates
     // -----------------------------------------------------------------------
@@ -304,10 +321,8 @@ impl EditorSession {
         let proj = Project::new(name, canvas);
         let summary = summarize_project(&proj);
         *self.project.write() = proj;
-        self.commands.write().clear();
         *self.project_path.write() = None;
-        self.beat_lists.write().clear();
-        self.waveforms.write().clear();
+        self.reset_project_runtime_state();
         Ok(summary)
     }
 
@@ -384,8 +399,8 @@ impl EditorSession {
         let summary = summarize_project(&proj);
         let main_path = ProjectStore::project_file_path(project_dir, format);
         *self.project.write() = proj;
-        self.commands.write().clear();
         *self.project_path.write() = Some(main_path);
+        self.reset_project_runtime_state();
         Ok(RecoveryLoadSummary {
             project: summary,
             recovered_from_backup,
@@ -494,8 +509,8 @@ impl EditorSession {
         let proj = load_project(path, format)?;
         let summary = summarize_project(&proj);
         *self.project.write() = proj;
-        self.commands.write().clear();
         *self.project_path.write() = Some(path.to_path_buf());
+        self.reset_project_runtime_state();
         Ok(summary)
     }
 
@@ -536,8 +551,8 @@ impl EditorSession {
         let loaded = load_for_recovery(path, format)?;
         if let Some(ref recovery) = loaded {
             *self.project.write() = recovery.project.clone();
-            self.commands.write().clear();
             *self.project_path.write() = Some(path.to_path_buf());
+            self.reset_project_runtime_state();
         }
         Ok(loaded)
     }
@@ -558,8 +573,8 @@ impl EditorSession {
         let proj = instantiate_template(template, bindings)?;
         let summary = summarize_project(&proj);
         *self.project.write() = proj;
-        self.commands.write().clear();
         *self.project_path.write() = None;
+        self.reset_project_runtime_state();
         Ok(summary)
     }
 
@@ -568,28 +583,40 @@ impl EditorSession {
     // -----------------------------------------------------------------------
 
     pub fn execute_command(&self, cmd: TimelineCommand, now_ms: u64) -> FfiResult<UndoRedoState> {
-        let mut proj = self.project.write();
-        self.commands.write().execute(&mut proj, cmd)?;
-        proj.modified_at_epoch_ms = now_ms;
+        {
+            let mut proj = self.project.write();
+            self.commands.write().execute(&mut proj, cmd)?;
+            proj.modified_at_epoch_ms = now_ms;
+        }
         self.autosave.write().mark_dirty(now_ms);
         Ok(self.undo_redo_state_locked())
     }
 
     pub fn undo(&self, now_ms: u64) -> FfiResult<bool> {
-        let mut proj = self.project.write();
-        let changed = self.commands.write().undo(&mut proj)?;
+        let changed = {
+            let mut proj = self.project.write();
+            let changed = self.commands.write().undo(&mut proj)?;
+            if changed {
+                proj.modified_at_epoch_ms = now_ms;
+            }
+            changed
+        };
         if changed {
-            proj.modified_at_epoch_ms = now_ms;
             self.autosave.write().mark_dirty(now_ms);
         }
         Ok(changed)
     }
 
     pub fn redo(&self, now_ms: u64) -> FfiResult<bool> {
-        let mut proj = self.project.write();
-        let changed = self.commands.write().redo(&mut proj)?;
+        let changed = {
+            let mut proj = self.project.write();
+            let changed = self.commands.write().redo(&mut proj)?;
+            if changed {
+                proj.modified_at_epoch_ms = now_ms;
+            }
+            changed
+        };
         if changed {
-            proj.modified_at_epoch_ms = now_ms;
             self.autosave.write().mark_dirty(now_ms);
         }
         Ok(changed)
@@ -994,12 +1021,18 @@ impl EditorSession {
     ) -> FfiResult<()> {
         let lut = load_builtin_lut(preset_id)
             .ok_or_else(|| FfiError::NotFound(format!("built-in LUT '{preset_id}'")))?;
-        self.lut_cache.write().insert(preset_id.to_string(), lut);
+        {
+            let mut cache = self.lut_cache.write();
+            if cache.len() >= MAX_LUT_CACHE_ENTRIES && !cache.contains_key(preset_id) {
+                cache.clear();
+            }
+            cache.insert(preset_id.to_string(), lut);
+        }
         let mut grade = self.get_clip_color_grade(clip_id)?;
         grade.lut = Some(LutConfig {
             lut_id: Some(preset_id.to_string()),
             path: None,
-            intensity: intensity.clamp(0.0, 1.0),
+            intensity: sanitize_f32_clamped(intensity, 0.0, 1.0, 1.0),
         });
         self.execute_command(
             TimelineCommand::SetColorGrade {
@@ -1021,12 +1054,18 @@ impl EditorSession {
         let text = std::fs::read_to_string(cube_path).map_err(|e| FfiError::Io(e.to_string()))?;
         let lut = Lut3D::parse_cube(&text)?;
         let key = cube_path.to_string_lossy().to_string();
-        self.lut_cache.write().insert(key.clone(), lut);
+        {
+            let mut cache = self.lut_cache.write();
+            if cache.len() >= MAX_LUT_CACHE_ENTRIES && !cache.contains_key(&key) {
+                cache.clear();
+            }
+            cache.insert(key.clone(), lut);
+        }
         let mut grade = self.get_clip_color_grade(clip_id)?;
         grade.lut = Some(LutConfig {
             lut_id: Some(key.clone()),
             path: Some(key.clone()),
-            intensity: intensity.clamp(0.0, 1.0),
+            intensity: sanitize_f32_clamped(intensity, 0.0, 1.0, 1.0),
         });
         self.execute_command(
             TimelineCommand::SetColorGrade {
@@ -1139,7 +1178,7 @@ impl EditorSession {
     // -----------------------------------------------------------------------
 
     pub fn set_audio_volume(&self, clip_id: ClipId, volume: f32, now_ms: u64) -> FfiResult<f32> {
-        let clamped = volume.clamp(0.0, 2.0);
+        let clamped = sanitize_f32_clamped(volume, 0.0, 2.0, 1.0);
         let mut proj = self.project.write();
         let (clip, _) = proj
             .find_clip_mut(clip_id)
@@ -1254,7 +1293,7 @@ impl EditorSession {
         intensity: f32,
         now_ms: u64,
     ) -> FfiResult<f32> {
-        let clamped = intensity.clamp(0.0, 1.0);
+        let clamped = sanitize_f32_clamped(intensity, 0.0, 1.0, 0.0);
         let mut proj = self.project.write();
         let (clip, _) = proj
             .find_clip_mut(clip_id)
@@ -1335,7 +1374,11 @@ impl EditorSession {
     ) -> FfiResult<usize> {
         let mip = WaveformMipmap::build(samples, channels, sample_rate)?;
         let count = mip.peaks(MipLevel::Detail1px).len();
-        self.waveforms.write().insert(media_id, mip);
+        let mut waveforms = self.waveforms.write();
+        if waveforms.len() >= MAX_WAVEFORM_CACHE_ENTRIES && !waveforms.contains_key(&media_id) {
+            waveforms.clear();
+        }
+        waveforms.insert(media_id, mip);
         Ok(count)
     }
 
@@ -1924,6 +1967,7 @@ impl EditorSession {
         {
             return Err(FfiError::ExportAlreadyRunning);
         }
+        let _running_guard = ExportRunningGuard(&self.export_running);
 
         self.export_cancel.store(false, Ordering::Release);
         let duration_us = self.project.read().total_duration_us().0.max(1);
@@ -1938,7 +1982,6 @@ impl EditorSession {
             render_frame,
         );
 
-        self.export_running.store(false, Ordering::Release);
         Ok(result?)
     }
 
@@ -1954,9 +1997,22 @@ impl EditorSession {
                 let mut luts = self.lut_cache.write();
                 let count = luts.len();
                 luts.clear();
+                drop(luts);
+                self.waveforms.write().clear();
+                self.beat_lists.write().clear();
+                *self.automontage_last_request.write() = None;
+                tracing::info!(
+                    "[MEDIA] critical memory trim: frames={frames_evicted}, thumbs={thumbnails_evicted}, luts={count}"
+                );
                 count
             }
-            MemoryPressure::Normal | MemoryPressure::Moderate => 0,
+            MemoryPressure::Moderate => {
+                tracing::info!(
+                    "[MEDIA] moderate memory trim: frames={frames_evicted}, thumbs={thumbnails_evicted}"
+                );
+                0
+            }
+            MemoryPressure::Normal => 0,
         };
 
         MemoryTrimReport {
@@ -1979,6 +2035,23 @@ impl EditorSession {
 // ---------------------------------------------------------------------------
 // Internal helpers & DTO conversions
 // ---------------------------------------------------------------------------
+
+struct ExportRunningGuard<'a>(&'a AtomicBool);
+
+impl Drop for ExportRunningGuard<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::Release);
+    }
+}
+
+#[inline]
+fn sanitize_f32_clamped(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback.clamp(min, max)
+    }
+}
 
 trait RationalFpsExt {
     fn validate_or_err(&self) -> FfiResult<()>;

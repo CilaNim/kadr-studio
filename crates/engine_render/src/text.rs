@@ -357,18 +357,24 @@ impl TrueTypeData {
             return None;
         }
         let (start, end) = if self.index_to_loc_format == 0 {
-            let a = read_u16_be(&self.bytes, self.loca_offset + gid as usize * 2).ok()? as usize * 2;
-            let b = read_u16_be(&self.bytes, self.loca_offset + (gid as usize + 1) * 2).ok()? as usize * 2;
+            let off_a = self.loca_offset.checked_add(gid as usize * 2)?;
+            let off_b = self.loca_offset.checked_add((gid as usize + 1) * 2)?;
+            let a = (read_u16_be(&self.bytes, off_a).ok()? as usize).checked_mul(2)?;
+            let b = (read_u16_be(&self.bytes, off_b).ok()? as usize).checked_mul(2)?;
             (a, b)
         } else {
-            let a = read_u32_be(&self.bytes, self.loca_offset + gid as usize * 4).ok()? as usize;
-            let b = read_u32_be(&self.bytes, self.loca_offset + (gid as usize + 1) * 4).ok()? as usize;
+            let off_a = self.loca_offset.checked_add(gid as usize * 4)?;
+            let off_b = self.loca_offset.checked_add((gid as usize + 1) * 4)?;
+            let a = read_u32_be(&self.bytes, off_a).ok()? as usize;
+            let b = read_u32_be(&self.bytes, off_b).ok()? as usize;
             (a, b)
         };
-        if end <= start || self.glyf_offset + end > self.bytes.len() {
+        let abs_start = self.glyf_offset.checked_add(start)?;
+        let abs_end = self.glyf_offset.checked_add(end)?;
+        if abs_end <= abs_start || abs_end > self.bytes.len() {
             return None;
         }
-        Some((self.glyf_offset + start, self.glyf_offset + end))
+        Some((abs_start, abs_end))
     }
 
     fn load_contours(&self, gid: u16, depth: u8) -> Vec<Vec<OutlinePoint>> {

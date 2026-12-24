@@ -110,6 +110,8 @@ impl RgbaImageF32 {
         if self.width == 0 || self.height == 0 {
             return [0.0; 4];
         }
+        let u = if u.is_finite() { u } else { 0.0 };
+        let v = if v.is_finite() { v } else { 0.0 };
         let fx = (u * self.width as f32 - 0.5).clamp(0.0, (self.width - 1) as f32);
         let fy = (v * self.height as f32 - 0.5).clamp(0.0, (self.height - 1) as f32);
         let x0 = fx.floor() as u32;

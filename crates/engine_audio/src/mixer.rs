@@ -46,7 +46,13 @@ impl AudioEasing {
     /// Evaluates the normalized easing curve at `t` clamped to `[0.0, 1.0]`.
     #[inline]
     pub fn evaluate(self, t: f32) -> f32 {
-        let u = t.clamp(0.0, 1.0);
+        let u = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else if t.is_sign_positive() && t.is_infinite() {
+            1.0
+        } else {
+            0.0
+        };
         match self {
             Self::Linear => u,
             Self::EaseIn => u * u,

@@ -214,7 +214,8 @@ class OboeAudioBridge(private val context: Context) {
             }
             target.absolutePath
         } catch (e: Exception) {
-            Log.e("KadrAudio", "Failed to copy audio URI $uriString: ${e.message}", e)
+            Log.e("KadrAudio", "[AUDIO] Failed to copy audio URI $uriString: ${e.message}", e)
+            runCatching { if (target.exists()) target.delete() }
             uriString
         }
     }
@@ -265,13 +266,18 @@ class OboeAudioBridge(private val context: Context) {
         val outFile = File(context.filesDir, "voiceover_${System.currentTimeMillis()}.wav")
         currentVoiceoverFile = outFile
 
-        val recorder = AudioRecord(
-            MediaRecorder.AudioSource.MIC,
-            sampleRate,
-            AudioFormat.CHANNEL_IN_MONO,
-            AudioFormat.ENCODING_PCM_16BIT,
-            maxOf(minBuf * 2, 4096),
-        )
+        val recorder = try {
+            AudioRecord(
+                MediaRecorder.AudioSource.MIC,
+                sampleRate,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf * 2, 4096),
+            )
+        } catch (e: Exception) {
+            Log.e("KadrAudio", "[AUDIO] AudioRecord init failed: ${e.message}", e)
+            return false
+        }
         if (recorder.state != AudioRecord.STATE_INITIALIZED) {
             recorder.release()
             return false
@@ -279,22 +285,38 @@ class OboeAudioBridge(private val context: Context) {
 
         audioRecord = recorder
         recording.set(true)
-        recorder.startRecording()
+        try {
+            recorder.startRecording()
+        } catch (e: Exception) {
+            Log.e("KadrAudio", "[AUDIO] startRecording failed: ${e.message}", e)
+            recording.set(false)
+            runCatching { recorder.release() }
+            audioRecord = null
+            return false
+        }
 
         recordThread = Thread {
             val buffer = ByteArray(4096)
             var totalBytes = 0L
-            FileOutputStream(outFile).use { fos ->
-                fos.write(ByteArray(44)) // Placeholder RIFF header
-                while (recording.get()) {
-                    val read = recorder.read(buffer, 0, buffer.size)
-                    if (read > 0) {
-                        fos.write(buffer, 0, read)
-                        totalBytes += read
+            try {
+                FileOutputStream(outFile).use { fos ->
+                    fos.write(ByteArray(44)) // Placeholder RIFF header
+                    while (recording.get()) {
+                        val read = recorder.read(buffer, 0, buffer.size)
+                        if (read > 0) {
+                            fos.write(buffer, 0, read)
+                            totalBytes += read
+                        } else if (read < 0) {
+                            Log.w("KadrAudio", "[AUDIO] AudioRecord.read returned error $read")
+                            break
+                        }
                     }
                 }
+                writeWavHeader(outFile, totalBytes, sampleRate, 1, 16)
+            } catch (e: Exception) {
+                Log.e("KadrAudio", "[AUDIO] Voiceover recording I/O error: ${e.message}", e)
+                recording.set(false)
             }
-            writeWavHeader(outFile, totalBytes, sampleRate, 1, 16)
         }.apply { start() }
         return true
     }

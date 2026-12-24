@@ -33,7 +33,13 @@ impl Easing {
     /// Applies the easing curve to normalized progress `t` in `[0.0, 1.0]`.
     #[inline]
     pub fn apply(self, t: f64) -> f64 {
-        let t = t.clamp(0.0, 1.0);
+        let t = if t.is_finite() {
+            t.clamp(0.0, 1.0)
+        } else if t.is_sign_positive() && t.is_infinite() {
+            1.0
+        } else {
+            0.0
+        };
         match self {
             Self::Linear => t,
             Self::EaseIn => t * t * t,

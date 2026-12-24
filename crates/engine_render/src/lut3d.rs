@@ -183,17 +183,21 @@ impl Lut3D {
     /// Evaluate the 3D LUT using trilinear interpolation.
     #[inline]
     pub fn sample_trilinear(&self, rgb: [f32; 3]) -> [f32; 3] {
+        if self.size == 0 || self.data.is_empty() {
+            return [0.0, 0.0, 0.0];
+        }
         let max_idx = (self.size - 1) as f32;
         let mut coords = [0.0f32; 3];
         for c in 0..3 {
+            let v = if rgb[c].is_finite() { rgb[c] } else { 0.0 };
             let span = (self.domain_max[c] - self.domain_min[c]).max(1e-6);
-            let norm = ((rgb[c] - self.domain_min[c]) / span).clamp(0.0, 1.0);
+            let norm = ((v - self.domain_min[c]) / span).clamp(0.0, 1.0);
             coords[c] = norm * max_idx;
         }
 
-        let r0 = coords[0].floor() as usize;
-        let g0 = coords[1].floor() as usize;
-        let b0 = coords[2].floor() as usize;
+        let r0 = (coords[0].floor() as usize).min(self.size - 1);
+        let g0 = (coords[1].floor() as usize).min(self.size - 1);
+        let b0 = (coords[2].floor() as usize).min(self.size - 1);
         let r1 = (r0 + 1).min(self.size - 1);
         let g1 = (g0 + 1).min(self.size - 1);
         let b1 = (b0 + 1).min(self.size - 1);
@@ -226,7 +230,12 @@ impl Lut3D {
 
     #[inline]
     fn at(&self, r: usize, g: usize, b: usize) -> [f32; 3] {
-        self.data[(b * self.size + g) * self.size + r]
+        let idx = b
+            .saturating_mul(self.size)
+            .saturating_add(g)
+            .saturating_mul(self.size)
+            .saturating_add(r);
+        self.data.get(idx).copied().unwrap_or([0.0, 0.0, 0.0])
     }
 
     /// Pack into RGBA32F bytes (`size^3 * 16` bytes) for GPU upload.
@@ -510,4 +519,25 @@ fn parse_finite_f32(token: &str, line_no: usize) -> Result<f32, RenderError> {
         )));
     }
     Ok(v)
+}
+
+#[cfg(test)]
+mod lut_edge_tests {
+    use super::*;
+
+    #[test]
+    fn trilinear_sample_handles_nan_and_empty_lut() {
+        let id = Lut3D::identity(17).expect("identity 17");
+        let out = id.sample_trilinear([f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+        assert!(out.iter().all(|c| c.is_finite()));
+
+        let malformed = Lut3D {
+            title: "empty".into(),
+            size: 0,
+            domain_min: [0.0; 3],
+            domain_max: [1.0; 3],
+            data: Vec::new(),
+        };
+        assert_eq!(malformed.sample_trilinear([0.5, 0.5, 0.5]), [0.0, 0.0, 0.0]);
+    }
 }

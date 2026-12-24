@@ -132,7 +132,12 @@ class KadrEngineBridge {
     _inEditSession = false;
     _sessionStartClips = null;
     if (restored != null) {
-      _emit(_snapshot.copyWith(clips: restored));
+      final keepSelection = _snapshot.selectedClipId != null &&
+          restored.any((c) => c.id == _snapshot.selectedClipId);
+      _emit(_snapshot.copyWith(
+        clips: restored,
+        clearSelection: !keepSelection,
+      ));
     }
   }
 
@@ -235,7 +240,42 @@ class KadrEngineBridge {
     _emit(_snapshot.copyWith(clearSaveNotice: true));
   }
 
+  void _stopTransientActivities() {
+    _playbackTimer?.cancel();
+    _clockStopwatch.stop();
+    _exportTimer?.cancel();
+    _autoMontageTimer?.cancel();
+    _whisperTimer?.cancel();
+    _countdownTimer?.cancel();
+    _inEditSession = false;
+    _sessionStartClips = null;
+  }
+
   Future<void> onExitEditor() async {
+    _stopTransientActivities();
+    final needsReset = _snapshot.isPlaying ||
+        _snapshot.busyActions.isNotEmpty ||
+        _snapshot.isTranscribing ||
+        _snapshot.isRecordingVoiceover ||
+        _snapshot.voiceoverCountdown > 0 ||
+        _snapshot.exportProgress.running ||
+        _snapshot.autoMontageProgress.running;
+    if (needsReset) {
+      _emit(_snapshot.copyWith(
+        isPlaying: false,
+        isTranscribing: false,
+        isRecordingVoiceover: false,
+        voiceoverCountdown: 0,
+        exportProgress: _snapshot.exportProgress.running
+            ? const ExportProgress()
+            : _snapshot.exportProgress,
+        autoMontageProgress: _snapshot.autoMontageProgress.running
+            ? const AutoMontageProgressState()
+            : _snapshot.autoMontageProgress,
+        busyActions: const <String>{},
+      ));
+      await _syncNativePlayback(_snapshot.playheadUs, playing: false, forceSeek: false);
+    }
     await persistStateNow();
     if (_snapshot.storagePreferences.projectMode == SaveDestinationKind.externalFolder &&
         (_snapshot.storagePreferences.externalFolderUri?.isNotEmpty ?? false)) {
@@ -466,6 +506,9 @@ class KadrEngineBridge {
       );
       final playhead = (map['playhead_us'] as num?)?.toInt() ?? 0;
       final selId = map['selected_clip_id'] as String?;
+      final validSelId = selId != null && restoredClips.any((c) => c.id == selId)
+          ? selId
+          : (restoredClips.isNotEmpty ? restoredClips.first.id : null);
       _emit(_snapshot.copyWith(
         activeProjectId: (map['active_project_id'] as String?) ?? _snapshot.activeProjectId,
         activeProjectName: (map['active_project_name'] as String?) ?? _snapshot.activeProjectName,
@@ -474,7 +517,8 @@ class KadrEngineBridge {
         playheadUs: playhead,
         beatSnapEnabled: (map['beat_snap_enabled'] as bool?) ?? _snapshot.beatSnapEnabled,
         clips: restoredClips,
-        selectedClipId: selId ?? restoredClips.first.id,
+        selectedClipId: validSelId,
+        clearSelection: validSelId == null,
       ));
       await checkMissingMedia();
       await _syncNativePlayback(playhead, playing: false, forceSeek: true);
@@ -675,6 +719,7 @@ class KadrEngineBridge {
       fps: fps,
       updatedAtLabel: 'Now',
     );
+    _stopTransientActivities();
     _undoStack.clear();
     _redoStack.clear();
     _emit(_snapshot.copyWith(
@@ -687,6 +732,12 @@ class KadrEngineBridge {
       clearSelection: true,
       playheadUs: 0,
       isPlaying: false,
+      isTranscribing: false,
+      isRecordingVoiceover: false,
+      voiceoverCountdown: 0,
+      exportProgress: const ExportProgress(),
+      autoMontageProgress: const AutoMontageProgressState(),
+      busyActions: const <String>{},
     ));
     await _dispatchNative('project_create', {
       'id': id,
@@ -705,18 +756,29 @@ class KadrEngineBridge {
       }
     }
     if (match == null) return;
+    _stopTransientActivities();
+    _undoStack.clear();
+    _redoStack.clear();
     _emit(_snapshot.copyWith(
       activeProjectId: match.id,
       activeProjectName: match.name,
       aspectRatio: match.aspectRatio,
       fps: match.fps,
+      clearSelection: true,
       playheadUs: 0,
       isPlaying: false,
+      isTranscribing: false,
+      isRecordingVoiceover: false,
+      voiceoverCountdown: 0,
+      exportProgress: const ExportProgress(),
+      autoMontageProgress: const AutoMontageProgressState(),
+      busyActions: const <String>{},
     ));
     await _dispatchNative('project_load', {'id': id});
   }
 
   Future<void> createFromTemplate(String templateId) async {
+    if (_snapshot.templates.isEmpty) return;
     final tmpl = _snapshot.templates.firstWhere(
       (t) => t.id == templateId,
       orElse: () => _snapshot.templates.first,
@@ -743,6 +805,7 @@ class KadrEngineBridge {
       fps: tmpl.fps,
       updatedAtLabel: 'Now',
     );
+    _stopTransientActivities();
     _undoStack.clear();
     _redoStack.clear();
     _emit(_snapshot.copyWith(
@@ -754,6 +817,13 @@ class KadrEngineBridge {
       clips: slotClips,
       selectedClipId: slotClips.first.id,
       playheadUs: 0,
+      isPlaying: false,
+      isTranscribing: false,
+      isRecordingVoiceover: false,
+      voiceoverCountdown: 0,
+      exportProgress: const ExportProgress(),
+      autoMontageProgress: const AutoMontageProgressState(),
+      busyActions: const <String>{},
     ));
     await _dispatchNative('project_from_template', {
       'template_id': templateId,
@@ -1014,7 +1084,9 @@ class KadrEngineBridge {
     if (_undoStack.isEmpty) return;
     _redoStack.add(List<TimelineClip>.from(_snapshot.clips));
     final prev = _undoStack.removeLast();
-    _emit(_snapshot.copyWith(clips: prev));
+    final keepSelection = _snapshot.selectedClipId != null &&
+        prev.any((c) => c.id == _snapshot.selectedClipId);
+    _emit(_snapshot.copyWith(clips: prev, clearSelection: !keepSelection));
     await _dispatchNative('timeline_undo');
   }
 
@@ -1022,7 +1094,9 @@ class KadrEngineBridge {
     if (_redoStack.isEmpty) return;
     _undoStack.add(List<TimelineClip>.from(_snapshot.clips));
     final next = _redoStack.removeLast();
-    _emit(_snapshot.copyWith(clips: next));
+    final keepSelection = _snapshot.selectedClipId != null &&
+        next.any((c) => c.id == _snapshot.selectedClipId);
+    _emit(_snapshot.copyWith(clips: next, clearSelection: !keepSelection));
     await _dispatchNative('timeline_redo');
   }
 
@@ -2086,6 +2160,7 @@ class KadrEngineBridge {
     _emit(_snapshot.copyWith(
       clips: nextClips,
       selectedClipId: nextMain.isNotEmpty ? nextMain.first.id : null,
+      clearSelection: nextMain.isEmpty,
       playheadUs: 0,
       subtitles: req.autoSubtitles ? subtitleCues : _snapshot.subtitles,
       busyActions: nextBusy,
@@ -2106,6 +2181,7 @@ class KadrEngineBridge {
   // --- Export ---
 
   Future<void> startExport(ExportSettings settings) async {
+    if (_snapshot.exportProgress.running) return;
     final totalFrames = math.max(
       1,
       ((_snapshot.totalDurationUs / 1000000.0) * settings.fps).round(),

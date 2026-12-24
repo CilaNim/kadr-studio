@@ -130,8 +130,17 @@ impl MonotoneSpline {
     /// Evaluate the spline at `x`, clamping outside `[xs.first(), xs.last()]` and clamping output to `[0, 1]`.
     #[inline]
     pub fn evaluate(&self, x: f32) -> f32 {
-        let x = x.clamp(0.0, 1.0);
+        let x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else if x.is_sign_positive() && x.is_infinite() {
+            1.0
+        } else {
+            0.0
+        };
         let n = self.xs.len();
+        if n == 0 {
+            return x;
+        }
         if x <= self.xs[0] {
             return self.ys[0];
         }
@@ -256,8 +265,18 @@ impl RgbCurvesLut {
     /// Linearly sample one channel (`0=master, 1=red, 2=green, 3=blue`) at `x` in `[0, 1]`.
     #[inline]
     pub fn sample_channel(&self, channel: usize, x: f32) -> f32 {
-        let pos = x.clamp(0.0, 1.0) * (CURVE_LUT_SIZE - 1) as f32;
-        let i0 = pos.floor() as usize;
+        if channel >= 4 {
+            return if x.is_finite() { x.clamp(0.0, 1.0) } else { 0.0 };
+        }
+        let clamped_x = if x.is_finite() {
+            x.clamp(0.0, 1.0)
+        } else if x.is_sign_positive() && x.is_infinite() {
+            1.0
+        } else {
+            0.0
+        };
+        let pos = clamped_x * (CURVE_LUT_SIZE - 1) as f32;
+        let i0 = (pos.floor() as usize).min(CURVE_LUT_SIZE - 1);
         let i1 = (i0 + 1).min(CURVE_LUT_SIZE - 1);
         let t = pos - i0 as f32;
         self.entries[i0][channel] * (1.0 - t) + self.entries[i1][channel] * t
@@ -329,4 +348,31 @@ pub fn compute_histogram_linear(img: &RgbaImageF32, stride: usize) -> Histogram2
         idx += step;
     }
     hist
+}
+
+#[cfg(test)]
+mod edge_case_tests {
+    use super::*;
+
+    #[test]
+    fn spline_and_lut_handle_nan_and_out_of_bounds_channel() {
+        let spline = MonotoneSpline::from_points(&[
+            CurvePoint::new(0.0, 0.0),
+            CurvePoint::new(0.5, 0.4),
+            CurvePoint::new(0.5, 0.6),
+            CurvePoint::new(1.0, 1.0),
+        ])
+        .expect("duplicate x should deduplicate cleanly");
+
+        let v_nan = spline.evaluate(f32::NAN);
+        assert!(v_nan.is_finite());
+        assert_eq!(v_nan, 0.0);
+        assert_eq!(spline.evaluate(f32::INFINITY), 1.0);
+        assert_eq!(spline.evaluate(f32::NEG_INFINITY), 0.0);
+
+        let lut = RgbCurvesLut::default();
+        assert!(lut.sample_channel(0, f32::NAN).is_finite());
+        assert_eq!(lut.sample_channel(99, 0.5), 0.5);
+        assert_eq!(lut.sample_channel(99, f32::NAN), 0.0);
+    }
 }

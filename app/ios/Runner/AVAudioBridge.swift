@@ -13,8 +13,11 @@ final class AVAudioBridge {
 
   init() {
     engine.attach(playerNode)
-    let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2)!
-    engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+    if let format = AVAudioFormat(standardFormatWithSampleRate: 48_000, channels: 2) {
+      engine.connect(playerNode, to: engine.mainMixerNode, format: format)
+    } else {
+      print("[AUDIO] Failed to create 48 kHz stereo AVAudioFormat")
+    }
     interruptionObserver = NotificationCenter.default.addObserver(
       forName: AVAudioSession.interruptionNotification,
       object: nil,
@@ -43,7 +46,7 @@ final class AVAudioBridge {
       try session.setPreferredIOBufferDuration(0.005)
       try session.setActive(true)
     } catch {
-      // Session errors surface via startVoiceoverRecording return value.
+      print("[AUDIO] AVAudioSession configureSession failed: \(error.localizedDescription)")
     }
   }
 
@@ -55,13 +58,15 @@ final class AVAudioBridge {
       playerNode.play()
       return true
     } catch {
+      print("[AUDIO] AVAudioEngine start failed: \(error.localizedDescription)")
       return false
     }
   }
 
   func startVoiceoverRecording() -> Bool {
     configureSession(forRecording: true)
-    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first!
+    let docs = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first
+      ?? URL(fileURLWithPath: NSTemporaryDirectory())
     let url = docs.appendingPathComponent("voiceover_\(Int(Date().timeIntervalSince1970)).wav")
     voiceoverURL = url
 
@@ -79,6 +84,7 @@ final class AVAudioBridge {
       recorder = rec
       return rec.record()
     } catch {
+      print("[AUDIO] startVoiceoverRecording failed: \(error.localizedDescription)")
       return false
     }
   }

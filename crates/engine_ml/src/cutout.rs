@@ -382,6 +382,12 @@ pub fn postprocess_alpha_mask(mask: &CutoutMaskFrame, params: &CutoutParams) -> 
 
     let w = mask.width as usize;
     let h = mask.height as usize;
+    let Some(expected) = w.checked_mul(h) else {
+        return mask.clone();
+    };
+    if mask.alpha.len() < expected {
+        return mask.clone();
+    }
     let mut data = mask.alpha.clone();
 
     // 1. Morphological expand/contract (up to ±8 px separable structuring element).
@@ -988,5 +994,24 @@ mod tests {
         for (a, b) in base.alpha.iter().zip(inverted.alpha.iter()) {
             assert_eq!(*a + *b, 255);
         }
+    }
+
+    #[test]
+    fn postprocess_short_alpha_buffer_does_not_panic() {
+        let malformed = CutoutMaskFrame {
+            width: 16,
+            height: 16,
+            alpha: vec![255; 4],
+        };
+        let out = postprocess_alpha_mask(
+            &malformed,
+            &CutoutParams {
+                enabled: true,
+                feather: 0.5,
+                expand: 0.5,
+                invert: true,
+            },
+        );
+        assert_eq!(out, malformed);
     }
 }

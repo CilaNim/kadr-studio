@@ -713,4 +713,54 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn ffi_panic_guard_nan_volume_and_project_switch_reset() {
+        let (handle, dir) = test_session("panic_guard");
+
+        // 1. Panic inside FFI boundary is caught and recorded instead of unwinding.
+        let err = handle
+            .run_guarded::<(), _>("synthetic_op", || {
+                panic!("simulated internal failure");
+            })
+            .expect_err("panic must convert to Err");
+        assert!(err.contains("synthetic_op"));
+        assert!(handle
+            .last_error()
+            .unwrap_or_default()
+            .contains("simulated internal failure"));
+
+        // 2. NaN audio volume and denoise are sanitized instead of persisting NaN.
+        let m = MediaId::new();
+        let clip_id = timeline_add_main_clip(&handle, m, 1_000_000, None, 4, 4, 10).unwrap();
+        let vol = audio_set_volume(&handle, clip_id, f32::NAN, 20).unwrap();
+        assert!(vol.is_finite());
+        assert!((vol - 1.0).abs() < 1e-6);
+        let denoise = audio_set_denoise(&handle, clip_id, f32::NAN, 30).unwrap();
+        assert!(denoise.is_finite());
+        assert_eq!(denoise, 0.0);
+
+        // 3. Rendering a frame then switching projects clears frame_hold and cancels tokens.
+        let src = [128u8, 64u8, 32u8, 255u8].repeat(4 * 4);
+        let _ = preview_render_or_hold_last(&handle, clip_id, Some(src), 4, 4, 4, 4, false, 0)
+            .unwrap()
+            .expect("initial frame");
+        let _ = project_create(
+            &handle,
+            CreateProjectRequest {
+                name: "Fresh".into(),
+                aspect_ratio: AspectRatio::Landscape16x9,
+                fps_num: 30,
+                fps_den: 1,
+            },
+        )
+        .unwrap();
+        let new_clip = timeline_add_main_clip(&handle, MediaId::new(), 1_000_000, None, 4, 4, 40)
+            .unwrap();
+        let held_after_switch =
+            preview_render_or_hold_last(&handle, new_clip, None, 4, 4, 4, 4, false, 1).unwrap();
+        assert!(held_after_switch.is_none());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

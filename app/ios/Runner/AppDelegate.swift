@@ -25,7 +25,7 @@ final class KadrStoragePicker: NSObject, UIDocumentPickerDelegate {
   }
 
   func pickProjectFolder(result: @escaping FlutterResult) {
-    guard pendingFolderResult == nil, let host = hostController else {
+    guard activeMode == .none, pendingFolderResult == nil, let host = hostController else {
       result(["status": "cancelled"])
       return
     }
@@ -114,7 +114,7 @@ final class KadrStoragePicker: NSObject, UIDocumentPickerDelegate {
   }
 
   func saveExportToFiles(localPath: String, result: @escaping FlutterResult) {
-    guard pendingExportResult == nil, let host = hostController else {
+    guard activeMode == .none, pendingExportResult == nil, let host = hostController else {
       result(["status": "cancelled"])
       return
     }

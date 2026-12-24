@@ -197,6 +197,7 @@ class StoragePickerBridge(private val activity: Activity) {
             return mapOf("status" to "unavailable", "message" to "Rendered video file not found")
         }
         val safeName = displayName.ifBlank { "kadr_${System.currentTimeMillis()}.mp4" }
+        var pendingItemUri: Uri? = null
         return try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
                 val values = ContentValues().apply {
@@ -208,15 +209,18 @@ class StoragePickerBridge(private val activity: Activity) {
                 val resolver = context.contentResolver
                 val itemUri = resolver.insert(MediaStore.Video.Media.EXTERNAL_CONTENT_URI, values)
                     ?: return mapOf("status" to "unavailable", "message" to "MediaStore insert failed")
+                pendingItemUri = itemUri
                 resolver.openOutputStream(itemUri, "w")?.use { os ->
                     FileInputStream(src).use { it.copyTo(os) }
                 } ?: run {
                     resolver.delete(itemUri, null, null)
+                    pendingItemUri = null
                     return mapOf("status" to "unavailable", "message" to "MediaStore stream unavailable")
                 }
                 values.clear()
                 values.put(MediaStore.Video.Media.IS_PENDING, 0)
                 resolver.update(itemUri, values, null, null)
+                pendingItemUri = null
                 mapOf("status" to "saved", "uri" to itemUri.toString())
             } else {
                 @Suppress("DEPRECATION")
@@ -232,6 +236,9 @@ class StoragePickerBridge(private val activity: Activity) {
                 mapOf("status" to "saved", "uri" to dst.absolutePath)
             }
         } catch (e: Exception) {
+            pendingItemUri?.let { uri ->
+                runCatching { context.contentResolver.delete(uri, null, null) }
+            }
             Log.e(TAG_PICKER, "saveExportToGallery failed: ${e.message}", e)
             mapOf("status" to "unavailable", "message" to (e.message ?: "Gallery save failed"))
         }

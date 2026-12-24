@@ -49,11 +49,19 @@ pub struct SessionHandle {
 
 impl SessionHandle {
     pub fn create(config: SessionConfig) -> Result<Self, String> {
-        let session = EditorSession::new(config).map_err(err_msg)?;
-        Ok(Self {
-            inner: Arc::new(session),
-            last_error: Arc::new(RwLock::new(None)),
-        })
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| EditorSession::new(config)))
+        {
+            Ok(Ok(session)) => Ok(Self {
+                inner: Arc::new(session),
+                last_error: Arc::new(RwLock::new(None)),
+            }),
+            Ok(Err(e)) => Err(err_msg(e)),
+            Err(payload) => {
+                let msg = format!("FFI panic in session_create: {}", panic_payload_message(payload));
+                tracing::error!("[FFI] {msg}");
+                Err(msg)
+            }
+        }
     }
 
     pub fn create_default() -> Result<Self, String> {
@@ -66,6 +74,22 @@ impl SessionHandle {
 
     pub fn last_error(&self) -> Option<String> {
         self.last_error.read().clone()
+    }
+
+    /// Executes an FFI operation behind `catch_unwind` so no Rust panic can unwind across FFI.
+    pub fn run_guarded<T, F>(&self, op: &str, f: F) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, FfiError>,
+    {
+        match std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)) {
+            Ok(res) => self.map(res),
+            Err(payload) => {
+                let msg = format!("FFI panic in {op}: {}", panic_payload_message(payload));
+                tracing::error!("[FFI] {msg}");
+                *self.last_error.write() = Some(msg.clone());
+                Err(msg)
+            }
+        }
     }
 
     fn map<T>(&self, res: Result<T, FfiError>) -> Result<T, String> {
@@ -111,8 +135,10 @@ pub fn project_create(
     handle: &SessionHandle,
     req: CreateProjectRequest,
 ) -> Result<ProjectSummary, String> {
-    let fps = handle.map(RationalFps::new(req.fps_num, req.fps_den).map_err(FfiError::from))?;
-    handle.map(handle.inner.create_project(req.name, req.aspect_ratio, fps))
+    handle.run_guarded("project_create", || {
+        let fps = RationalFps::new(req.fps_num, req.fps_den)?;
+        handle.inner.create_project(req.name, req.aspect_ratio, fps)
+    })
 }
 
 pub fn project_summary(handle: &SessionHandle) -> ProjectSummary {
@@ -124,7 +150,9 @@ pub fn project_save(
     path: String,
     format: SerializationFormat,
 ) -> Result<(), String> {
-    handle.map(handle.inner.save_project(Path::new(&path), format))
+    handle.run_guarded("project_save", || {
+        handle.inner.save_project(Path::new(&path), format)
+    })
 }
 
 pub fn project_load(
@@ -132,7 +160,9 @@ pub fn project_load(
     path: String,
     format: SerializationFormat,
 ) -> Result<ProjectSummary, String> {
-    handle.map(handle.inner.load_project(Path::new(&path), format))
+    handle.run_guarded("project_load", || {
+        handle.inner.load_project(Path::new(&path), format)
+    })
 }
 
 pub fn project_recover(
@@ -140,8 +170,12 @@ pub fn project_recover(
     path: String,
     format: SerializationFormat,
 ) -> Result<bool, String> {
-    let rec = handle.map(handle.inner.recover_project(Path::new(&path), format))?;
-    Ok(rec.is_some())
+    handle.run_guarded("project_recover", || {
+        Ok(handle
+            .inner
+            .recover_project(Path::new(&path), format)?
+            .is_some())
+    })
 }
 
 pub fn project_has_recovery(handle: &SessionHandle, path: String) -> bool {
@@ -161,7 +195,7 @@ pub fn project_instantiate_template(
     template: ProjectTemplate,
     bindings: Vec<TemplateSlotBinding>,
 ) -> Result<ProjectSummary, String> {
-    handle.map(handle.inner.load_from_template(&template, &bindings))
+    handle.run_guarded("project_instantiate_template", || handle.inner.load_from_template(&template, &bindings))
 }
 
 // ---------------------------------------------------------------------------
@@ -176,7 +210,7 @@ pub fn storage_set_preferences(
     handle: &SessionHandle,
     prefs: StoragePreferences,
 ) -> Result<String, String> {
-    let saved = handle.map(handle.inner.storage_set_preferences(prefs))?;
+    let saved = handle.run_guarded("storage_set_preferences", || handle.inner.storage_set_preferences(prefs))?;
     Ok(saved.to_string_lossy().to_string())
 }
 
@@ -186,11 +220,13 @@ pub fn project_save_with_backup(
     format: SerializationFormat,
     cover_bytes: Option<Vec<u8>>,
 ) -> Result<SaveReport, String> {
-    handle.map(handle.inner.project_save_with_backup(
-        Path::new(&project_dir),
-        format,
-        cover_bytes.as_deref(),
-    ))
+    handle.run_guarded("project_save_with_backup", || {
+        handle.inner.project_save_with_backup(
+            Path::new(&project_dir),
+            format,
+            cover_bytes.as_deref(),
+        )
+    })
 }
 
 pub fn project_load_with_recovery(
@@ -198,11 +234,11 @@ pub fn project_load_with_recovery(
     project_dir: String,
     format: SerializationFormat,
 ) -> Result<RecoveryLoadSummary, String> {
-    handle.map(
+    handle.run_guarded("project_load_with_recovery", || {
         handle
             .inner
-            .project_load_with_recovery(Path::new(&project_dir), format),
-    )
+            .project_load_with_recovery(Path::new(&project_dir), format)
+    })
 }
 
 pub fn project_check_media_status(
@@ -242,16 +278,18 @@ pub fn preview_render_or_hold_last(
     bypass_color_grade: bool,
     frame_index: u32,
 ) -> Result<Option<PreviewFrameOutput>, String> {
-    handle.map(handle.inner.preview_render_or_hold_last(
-        clip_id,
-        source_rgba8.as_deref(),
-        src_w,
-        src_h,
-        dst_w,
-        dst_h,
-        bypass_color_grade,
-        frame_index,
-    ))
+    handle.run_guarded("preview_render_or_hold_last", || {
+        handle.inner.preview_render_or_hold_last(
+            clip_id,
+            source_rgba8.as_deref(),
+            src_w,
+            src_h,
+            dst_w,
+            dst_h,
+            bypass_color_grade,
+            frame_index,
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -269,7 +307,7 @@ pub fn timeline_add_main_clip(
     now_ms: u64,
 ) -> Result<ClipId, String> {
     let path_ref = source_path.as_deref().map(Path::new);
-    handle.map(
+    handle.run_guarded("timeline_add_main_clip", || 
         handle
             .inner
             .add_main_video_clip(media_id, duration_us, path_ref, width, height, now_ms),
@@ -299,7 +337,7 @@ pub fn timeline_split_clip(
     at_timeline_us: i64,
     now_ms: u64,
 ) -> Result<ClipId, String> {
-    handle.map(handle.inner.split_clip(clip_id, at_timeline_us, now_ms))
+    handle.run_guarded("timeline_split_clip", || handle.inner.split_clip(clip_id, at_timeline_us, now_ms))
 }
 
 pub fn timeline_trim_clip(
@@ -309,7 +347,7 @@ pub fn timeline_trim_clip(
     new_timeline_edge_us: i64,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("timeline_trim_clip", || 
         handle
             .inner
             .trim_clip(clip_id, edge, new_timeline_edge_us, now_ms),
@@ -322,7 +360,7 @@ pub fn timeline_slip_clip(
     source_delta_us: i64,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.slip_clip(clip_id, source_delta_us, now_ms))
+    handle.run_guarded("timeline_slip_clip", || handle.inner.slip_clip(clip_id, source_delta_us, now_ms))
 }
 
 pub fn timeline_delete_clip(
@@ -330,7 +368,7 @@ pub fn timeline_delete_clip(
     clip_id: ClipId,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.delete_clip(clip_id, now_ms))
+    handle.run_guarded("timeline_delete_clip", || handle.inner.delete_clip(clip_id, now_ms))
 }
 
 pub fn timeline_extract_clip(
@@ -339,7 +377,7 @@ pub fn timeline_extract_clip(
     target_overlay_track_id: TrackId,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("timeline_extract_clip", || 
         handle
             .inner
             .extract_clip_to_overlay(clip_id, target_overlay_track_id, now_ms),
@@ -351,7 +389,7 @@ pub fn timeline_duplicate_clip(
     clip_id: ClipId,
     now_ms: u64,
 ) -> Result<ClipId, String> {
-    handle.map(handle.inner.duplicate_clip(clip_id, now_ms))
+    handle.run_guarded("timeline_duplicate_clip", || handle.inner.duplicate_clip(clip_id, now_ms))
 }
 
 pub fn timeline_replace_clip(
@@ -362,7 +400,7 @@ pub fn timeline_replace_clip(
     new_source_in_us: Option<i64>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.replace_clip(
+    handle.run_guarded("timeline_replace_clip", || handle.inner.replace_clip(
         clip_id,
         new_media_ref,
         new_media_duration_us,
@@ -377,7 +415,7 @@ pub fn timeline_freeze_frame(
     at_timeline_us: i64,
     now_ms: u64,
 ) -> Result<(ClipId, ClipId), String> {
-    handle.map(handle.inner.freeze_frame(clip_id, at_timeline_us, now_ms))
+    handle.run_guarded("timeline_freeze_frame", || handle.inner.freeze_frame(clip_id, at_timeline_us, now_ms))
 }
 
 pub fn timeline_toggle_reverse(
@@ -385,7 +423,7 @@ pub fn timeline_toggle_reverse(
     clip_id: ClipId,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.toggle_reverse(clip_id, now_ms))
+    handle.run_guarded("timeline_toggle_reverse", || handle.inner.toggle_reverse(clip_id, now_ms))
 }
 
 pub fn timeline_set_transform(
@@ -394,15 +432,15 @@ pub fn timeline_set_transform(
     transform: Transform,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_transform(clip_id, transform, now_ms))
+    handle.run_guarded("timeline_set_transform", || handle.inner.set_transform(clip_id, transform, now_ms))
 }
 
 pub fn timeline_undo(handle: &SessionHandle, now_ms: u64) -> Result<bool, String> {
-    handle.map(handle.inner.undo(now_ms))
+    handle.run_guarded("timeline_undo", || handle.inner.undo(now_ms))
 }
 
 pub fn timeline_redo(handle: &SessionHandle, now_ms: u64) -> Result<bool, String> {
-    handle.map(handle.inner.redo(now_ms))
+    handle.run_guarded("timeline_redo", || handle.inner.redo(now_ms))
 }
 
 pub fn timeline_undo_redo_state(handle: &SessionHandle) -> UndoRedoState {
@@ -416,7 +454,7 @@ pub fn timeline_set_speed_regular(
     keep_pitch: bool,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("timeline_set_speed_regular", || 
         handle
             .inner
             .set_speed_regular(clip_id, rate, keep_pitch, now_ms),
@@ -429,7 +467,7 @@ pub fn timeline_set_speed_curve(
     speed: SpeedConfig,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_speed_curve(clip_id, speed, now_ms))
+    handle.run_guarded("timeline_set_speed_curve", || handle.inner.set_speed_curve(clip_id, speed, now_ms))
 }
 
 pub fn timeline_set_speed_preset(
@@ -438,7 +476,7 @@ pub fn timeline_set_speed_preset(
     preset: SpeedPreset,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_speed_preset(clip_id, preset, now_ms))
+    handle.run_guarded("timeline_set_speed_preset", || handle.inner.set_speed_preset(clip_id, preset, now_ms))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -452,7 +490,7 @@ pub fn timeline_toggle_keyframe(
     tolerance_us: i64,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.toggle_keyframe(
+    handle.run_guarded("timeline_toggle_keyframe", || handle.inner.toggle_keyframe(
         clip_id,
         property,
         local_us,
@@ -472,7 +510,7 @@ pub fn timeline_set_keyframe(
     easing: Easing,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("timeline_set_keyframe", || 
         handle
             .inner
             .set_keyframe(clip_id, property, local_us, value, easing, now_ms),
@@ -485,7 +523,7 @@ pub fn canvas_set_aspect(
     fps: Option<RationalFps>,
     now_ms: u64,
 ) -> Result<CanvasConfig, String> {
-    handle.map(handle.inner.set_canvas_aspect(aspect_ratio, fps, now_ms))
+    handle.run_guarded("canvas_set_aspect", || handle.inner.set_canvas_aspect(aspect_ratio, fps, now_ms))
 }
 
 pub fn canvas_set_background(handle: &SessionHandle, background: CanvasBackground, now_ms: u64) {
@@ -517,7 +555,7 @@ pub fn color_set_adjust(
     adjust: ColorAdjust,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_color_adjust(clip_id, adjust, now_ms))
+    handle.run_guarded("color_set_adjust", || handle.inner.set_color_adjust(clip_id, adjust, now_ms))
 }
 
 pub fn color_set_rgb_curves(
@@ -526,7 +564,7 @@ pub fn color_set_rgb_curves(
     curves: RgbCurves,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_rgb_curves(clip_id, curves, now_ms))
+    handle.run_guarded("color_set_rgb_curves", || handle.inner.set_rgb_curves(clip_id, curves, now_ms))
 }
 
 pub fn color_set_hsl(
@@ -535,7 +573,7 @@ pub fn color_set_hsl(
     hsl: HslConfig,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_hsl(clip_id, hsl, now_ms))
+    handle.run_guarded("color_set_hsl", || handle.inner.set_hsl(clip_id, hsl, now_ms))
 }
 
 pub fn color_apply_to_all_main(
@@ -543,7 +581,7 @@ pub fn color_apply_to_all_main(
     color_grade: ColorGrade,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.apply_color_to_all_main(color_grade, now_ms))
+    handle.run_guarded("color_apply_to_all_main", || handle.inner.apply_color_to_all_main(color_grade, now_ms))
 }
 
 pub fn color_list_builtin_luts(handle: &SessionHandle) -> Vec<LutPresetInfo> {
@@ -557,7 +595,7 @@ pub fn color_apply_builtin_lut(
     intensity: f32,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("color_apply_builtin_lut", || 
         handle
             .inner
             .apply_builtin_lut(clip_id, &preset_id, intensity, now_ms),
@@ -571,7 +609,7 @@ pub fn color_load_cube_lut(
     intensity: f32,
     now_ms: u64,
 ) -> Result<String, String> {
-    handle.map(
+    handle.run_guarded("color_load_cube_lut", || 
         handle
             .inner
             .load_cube_lut(clip_id, Path::new(&cube_path), intensity, now_ms),
@@ -588,7 +626,7 @@ pub fn clip_set_mask(
     mask: Option<MaskConfig>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_mask(clip_id, mask, now_ms))
+    handle.run_guarded("clip_set_mask", || handle.inner.set_mask(clip_id, mask, now_ms))
 }
 
 pub fn clip_set_cutout(
@@ -597,7 +635,7 @@ pub fn clip_set_cutout(
     cutout: CutoutConfig,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_cutout(clip_id, cutout, now_ms))
+    handle.run_guarded("clip_set_cutout", || handle.inner.set_cutout(clip_id, cutout, now_ms))
 }
 
 pub fn clip_set_chroma_key(
@@ -606,7 +644,7 @@ pub fn clip_set_chroma_key(
     chroma_key: Option<ChromaKeyConfig>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_chroma_key(clip_id, chroma_key, now_ms))
+    handle.run_guarded("clip_set_chroma_key", || handle.inner.set_chroma_key(clip_id, chroma_key, now_ms))
 }
 
 pub fn clip_set_blend_mode(
@@ -615,7 +653,7 @@ pub fn clip_set_blend_mode(
     blend_mode: BlendMode,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_blend_mode(clip_id, blend_mode, now_ms))
+    handle.run_guarded("clip_set_blend_mode", || handle.inner.set_blend_mode(clip_id, blend_mode, now_ms))
 }
 
 pub fn clip_set_fx(
@@ -624,7 +662,7 @@ pub fn clip_set_fx(
     fx: Vec<FxConfig>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_fx(clip_id, fx, now_ms))
+    handle.run_guarded("clip_set_fx", || handle.inner.set_fx(clip_id, fx, now_ms))
 }
 
 pub fn clip_set_transition_in(
@@ -633,7 +671,7 @@ pub fn clip_set_transition_in(
     transition: Option<TransitionConfig>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_transition_in(clip_id, transition, now_ms))
+    handle.run_guarded("clip_set_transition_in", || handle.inner.set_transition_in(clip_id, transition, now_ms))
 }
 
 pub fn timeline_apply_transition_to_all(
@@ -641,7 +679,7 @@ pub fn timeline_apply_transition_to_all(
     transition: Option<TransitionConfig>,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.apply_transition_to_all(transition, now_ms))
+    handle.run_guarded("timeline_apply_transition_to_all", || handle.inner.apply_transition_to_all(transition, now_ms))
 }
 
 // ---------------------------------------------------------------------------
@@ -654,7 +692,7 @@ pub fn audio_set_volume(
     volume: f32,
     now_ms: u64,
 ) -> Result<f32, String> {
-    handle.map(handle.inner.set_audio_volume(clip_id, volume, now_ms))
+    handle.run_guarded("audio_set_volume", || handle.inner.set_audio_volume(clip_id, volume, now_ms))
 }
 
 pub fn audio_set_fade(
@@ -664,7 +702,7 @@ pub fn audio_set_fade(
     fade_out_us: i64,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(
+    handle.run_guarded("audio_set_fade", || 
         handle
             .inner
             .set_audio_fade(clip_id, fade_in_us, fade_out_us, now_ms),
@@ -677,7 +715,7 @@ pub fn audio_extract_from_video(
     target_audio_track_id: TrackId,
     now_ms: u64,
 ) -> Result<ClipId, String> {
-    handle.map(
+    handle.run_guarded("audio_extract_from_video", || 
         handle
             .inner
             .extract_audio_from_video(clip_id, target_audio_track_id, now_ms),
@@ -691,7 +729,7 @@ pub fn audio_add_manual_beat(
     strength: f32,
     now_ms: u64,
 ) -> Result<Vec<BeatMarker>, String> {
-    handle.map(
+    handle.run_guarded("audio_add_manual_beat", || 
         handle
             .inner
             .add_manual_beat(clip_id, time_us, strength, now_ms),
@@ -707,7 +745,7 @@ pub fn audio_detect_auto_beats(
     density: BeatDensity,
     now_ms: u64,
 ) -> Result<Vec<BeatMarker>, String> {
-    handle.map(
+    handle.run_guarded("audio_detect_auto_beats", || 
         handle
             .inner
             .detect_auto_beats(clip_id, &samples, channels, sample_rate, density, now_ms),
@@ -731,7 +769,7 @@ pub fn audio_set_denoise(
     intensity: f32,
     now_ms: u64,
 ) -> Result<f32, String> {
-    handle.map(handle.inner.set_audio_denoise(clip_id, intensity, now_ms))
+    handle.run_guarded("audio_set_denoise", || handle.inner.set_audio_denoise(clip_id, intensity, now_ms))
 }
 
 pub fn audio_process_denoise(
@@ -741,7 +779,7 @@ pub fn audio_process_denoise(
     sample_rate: u32,
     intensity: f32,
 ) -> Result<Vec<f32>, String> {
-    handle.map(
+    handle.run_guarded("audio_process_denoise", || 
         handle
             .inner
             .process_denoise(&samples, channels, sample_rate, intensity),
@@ -754,7 +792,7 @@ pub fn audio_set_voice_changer(
     preset: VoiceChangerPreset,
     now_ms: u64,
 ) -> Result<(), String> {
-    handle.map(handle.inner.set_voice_changer(clip_id, preset, now_ms))
+    handle.run_guarded("audio_set_voice_changer", || handle.inner.set_voice_changer(clip_id, preset, now_ms))
 }
 
 pub fn audio_process_voice_changer(
@@ -764,7 +802,7 @@ pub fn audio_process_voice_changer(
     sample_rate: u32,
     preset: VoiceChangerPreset,
 ) -> Result<Vec<f32>, String> {
-    handle.map(
+    handle.run_guarded("audio_process_voice_changer", || 
         handle
             .inner
             .process_voice_changer(&samples, channels, sample_rate, preset),
@@ -780,11 +818,11 @@ pub fn audio_voiceover_tick(handle: &SessionHandle, delta_us: i64) -> CountdownS
 }
 
 pub fn audio_voiceover_push(handle: &SessionHandle, pcm: Vec<f32>) -> Result<(), String> {
-    handle.map(handle.inner.voiceover_push_samples(&pcm))
+    handle.run_guarded("audio_voiceover_push", || handle.inner.voiceover_push_samples(&pcm))
 }
 
 pub fn audio_voiceover_finish(handle: &SessionHandle, output_path: String) -> Result<i64, String> {
-    handle.map(handle.inner.voiceover_finish_to_wav(Path::new(&output_path)))
+    handle.run_guarded("audio_voiceover_finish", || handle.inner.voiceover_finish_to_wav(Path::new(&output_path)))
 }
 
 pub fn audio_build_waveform(
@@ -794,7 +832,7 @@ pub fn audio_build_waveform(
     channels: usize,
     sample_rate: u32,
 ) -> Result<usize, String> {
-    handle.map(
+    handle.run_guarded("audio_build_waveform", || 
         handle
             .inner
             .build_waveform_mipmap(media_id, &samples, channels, sample_rate),
@@ -826,7 +864,7 @@ pub fn text_add_clip(
     duration_us: i64,
     now_ms: u64,
 ) -> Result<ClipId, String> {
-    handle.map(
+    handle.run_guarded("text_add_clip", || 
         handle
             .inner
             .add_text_clip(track_id, style, timeline_start_us, duration_us, now_ms),
@@ -837,14 +875,14 @@ pub fn subtitles_import_srt_str(
     handle: &SessionHandle,
     srt_text: String,
 ) -> Result<Vec<SubtitleCue>, String> {
-    handle.map(handle.inner.import_srt_str(&srt_text))
+    handle.run_guarded("subtitles_import_srt_str", || handle.inner.import_srt_str(&srt_text))
 }
 
 pub fn subtitles_import_srt_file(
     handle: &SessionHandle,
     path: String,
 ) -> Result<Vec<SubtitleCue>, String> {
-    handle.map(handle.inner.import_srt_file(Path::new(&path)))
+    handle.run_guarded("subtitles_import_srt_file", || handle.inner.import_srt_file(Path::new(&path)))
 }
 
 pub fn subtitles_export_srt_str(handle: &SessionHandle, cues: Vec<SubtitleCue>) -> String {
@@ -856,7 +894,7 @@ pub fn subtitles_export_srt_file(
     path: String,
     cues: Vec<SubtitleCue>,
 ) -> Result<(), String> {
-    handle.map(handle.inner.export_srt_file(Path::new(&path), &cues))
+    handle.run_guarded("subtitles_export_srt_file", || handle.inner.export_srt_file(Path::new(&path), &cues))
 }
 
 pub fn models_list(handle: &SessionHandle) -> Vec<ModelInfoDto> {
@@ -869,7 +907,7 @@ pub fn models_list(handle: &SessionHandle) -> Vec<ModelInfoDto> {
 }
 
 pub fn models_status(handle: &SessionHandle, model_id: String) -> Result<ModelStatus, String> {
-    handle.map(handle.inner.model_status(&model_id))
+    handle.run_guarded("models_status", || handle.inner.model_status(&model_id))
 }
 
 pub fn models_verify(
@@ -877,7 +915,7 @@ pub fn models_verify(
     path: String,
     expected_sha256: String,
 ) -> Result<String, String> {
-    handle.map(handle.inner.verify_model(Path::new(&path), &expected_sha256))
+    handle.run_guarded("models_verify", || handle.inner.verify_model(Path::new(&path), &expected_sha256))
 }
 
 pub fn models_import_offline(
@@ -885,7 +923,7 @@ pub fn models_import_offline(
     src_path: String,
     model_id: String,
 ) -> Result<String, String> {
-    let dest = handle.map(
+    let dest = handle.run_guarded("models_import_offline", || 
         handle
             .inner
             .import_offline_model(Path::new(&src_path), &model_id),
@@ -909,7 +947,7 @@ pub fn preview_render_frame(
     bypass_color_grade: bool,
     frame_index: u32,
 ) -> Result<PreviewFrameOutput, String> {
-    handle.map(handle.inner.render_preview_frame(
+    handle.run_guarded("preview_render_frame", || handle.inner.render_preview_frame(
         clip_id,
         &source_rgba8,
         src_w,
@@ -930,7 +968,7 @@ pub fn preview_composite_blend(
     blend_mode: BlendMode,
     opacity: f32,
 ) -> Result<PreviewFrameOutput, String> {
-    handle.map(handle.inner.composite_blend_preview(
+    handle.run_guarded("preview_composite_blend", || handle.inner.composite_blend_preview(
         &base_rgba8,
         &top_rgba8,
         width,
@@ -949,7 +987,7 @@ pub fn preview_render_transition(
     transition: TransitionType,
     progress: f32,
 ) -> Result<PreviewFrameOutput, String> {
-    handle.map(handle.inner.render_transition_preview(
+    handle.run_guarded("preview_render_transition", || handle.inner.render_transition_preview(
         &a_rgba8,
         &b_rgba8,
         width,
@@ -996,7 +1034,7 @@ pub fn sfx_synthesize_wav(
     preset: SfxPresetId,
     sample_rate: u32,
 ) -> Result<Vec<u8>, String> {
-    handle.map(handle.inner.generate_sfx_wav(preset, sample_rate))
+    handle.run_guarded("sfx_synthesize_wav", || handle.inner.generate_sfx_wav(preset, sample_rate))
 }
 
 pub fn content_list_starter_fonts(handle: &SessionHandle) -> Vec<FontEntry> {
@@ -1008,7 +1046,7 @@ pub fn content_import_fonts_batch(
     input_paths: Vec<String>,
 ) -> Result<BatchFontImportReport, String> {
     let paths: Vec<PathBuf> = input_paths.into_iter().map(PathBuf::from).collect();
-    handle.map(handle.inner.import_fonts_batch(&paths))
+    handle.run_guarded("content_import_fonts_batch", || handle.inner.import_fonts_batch(&paths))
 }
 
 pub fn content_list_title_templates(handle: &SessionHandle) -> Vec<TitleTemplate> {
@@ -1023,7 +1061,7 @@ pub fn content_parse_assets_manifest(
     handle: &SessionHandle,
     json: String,
 ) -> Result<AssetsManifest, String> {
-    handle.map(handle.inner.load_assets_manifest_json(&json))
+    handle.run_guarded("content_parse_assets_manifest", || handle.inner.load_assets_manifest_json(&json))
 }
 
 pub fn content_verify_asset(
@@ -1031,7 +1069,7 @@ pub fn content_verify_asset(
     path: String,
     expected_sha256: String,
 ) -> Result<String, String> {
-    handle.map(
+    handle.run_guarded("content_verify_asset", || 
         handle
             .inner
             .verify_asset_sha256(Path::new(&path), &expected_sha256),
@@ -1047,7 +1085,7 @@ pub fn ml_list_models(handle: &SessionHandle) -> Vec<MlModelSpec> {
 }
 
 pub fn ml_storage_usage(handle: &SessionHandle) -> Result<ModelStorageUsage, String> {
-    handle.map(handle.inner.ml_storage_usage())
+    handle.run_guarded("ml_storage_usage", || handle.inner.ml_storage_usage())
 }
 
 pub fn ml_import_local_model(
@@ -1055,7 +1093,7 @@ pub fn ml_import_local_model(
     src_path: String,
     model_id: String,
 ) -> Result<String, String> {
-    let dest = handle.map(
+    let dest = handle.run_guarded("ml_import_local_model", || 
         handle
             .inner
             .ml_import_local_model(Path::new(&src_path), &model_id),
@@ -1064,7 +1102,7 @@ pub fn ml_import_local_model(
 }
 
 pub fn ml_delete_model(handle: &SessionHandle, model_id: String) -> Result<u64, String> {
-    handle.map(handle.inner.ml_delete_model(&model_id))
+    handle.run_guarded("ml_delete_model", || handle.inner.ml_delete_model(&model_id))
 }
 
 pub async fn ml_download_model<F>(
@@ -1095,7 +1133,7 @@ pub fn ml_whisper_transcribe_sync<F>(
 where
     F: FnMut(TranscribeProgress),
 {
-    handle.map(
+    handle.run_guarded("ml_whisper_transcribe_sync", || 
         handle
             .inner
             .ml_transcribe_sync(&pcm_16k, &options, model_id.as_deref(), on_progress),
@@ -1112,7 +1150,7 @@ pub fn ml_whisper_edit_text(
     index: usize,
     new_text: String,
 ) -> Result<Vec<SubtitleSegment>, String> {
-    handle.map(
+    handle.run_guarded("ml_whisper_edit_text", || 
         handle
             .inner
             .ml_edit_subtitle_text(&mut segments, index, new_text),
@@ -1135,7 +1173,7 @@ pub fn ml_whisper_parse_srt(
     handle: &SessionHandle,
     srt_text: String,
 ) -> Result<Vec<SubtitleSegment>, String> {
-    handle.map(handle.inner.ml_parse_srt(&srt_text))
+    handle.run_guarded("ml_whisper_parse_srt", || handle.inner.ml_parse_srt(&srt_text))
 }
 
 pub fn ml_whisper_serialize_srt(handle: &SessionHandle, segments: Vec<SubtitleSegment>) -> String {
@@ -1156,7 +1194,7 @@ where
     F: FnMut(CutoutProgress),
 {
     let refs: Vec<&[u8]> = frames_rgba.iter().map(|v| v.as_slice()).collect();
-    handle.map(
+    handle.run_guarded("ml_cutout_process_clip", || 
         handle
             .inner
             .ml_segment_clip_cutout(clip_id, width, height, &model_id, &refs, on_progress),
@@ -1168,11 +1206,11 @@ pub fn ml_cutout_cancel(handle: &SessionHandle) {
 }
 
 pub fn ml_cutout_cache_bytes(handle: &SessionHandle) -> Result<u64, String> {
-    handle.map(handle.inner.ml_cutout_cache_bytes())
+    handle.run_guarded("ml_cutout_cache_bytes", || handle.inner.ml_cutout_cache_bytes())
 }
 
 pub fn ml_cutout_invalidate_clip(handle: &SessionHandle, clip_id: ClipId) -> Result<u64, String> {
-    handle.map(handle.inner.ml_cutout_invalidate_clip(clip_id))
+    handle.run_guarded("ml_cutout_invalidate_clip", || handle.inner.ml_cutout_invalidate_clip(clip_id))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1186,7 +1224,7 @@ pub fn ml_cutout_render_preview(
     bypass_color_grade: bool,
     frame_index: u32,
 ) -> Result<PreviewFrameOutput, String> {
-    handle.map(handle.inner.ml_render_preview_with_cutout(
+    handle.run_guarded("ml_cutout_render_preview", || handle.inner.ml_render_preview_with_cutout(
         clip_id,
         &source_rgba8,
         src_w,
@@ -1217,14 +1255,16 @@ pub fn automontage_run<F>(
 where
     F: FnMut(AutoMontageProgress),
 {
-    handle.map(handle.inner.automontage_run(
-        &config,
-        &sources,
-        music.as_ref(),
-        subtitles.as_deref(),
-        now_ms,
-        on_progress,
-    ))
+    handle.run_guarded("automontage_run", || {
+        handle.inner.automontage_run(
+            &config,
+            &sources,
+            music.as_ref(),
+            subtitles.as_deref(),
+            now_ms,
+            on_progress,
+        )
+    })
 }
 
 pub fn automontage_reroll<F>(
@@ -1235,7 +1275,9 @@ pub fn automontage_reroll<F>(
 where
     F: FnMut(AutoMontageProgress),
 {
-    handle.map(handle.inner.automontage_reroll(now_ms, on_progress))
+    handle.run_guarded("automontage_reroll", || {
+        handle.inner.automontage_reroll(now_ms, on_progress)
+    })
 }
 
 pub fn automontage_cancel(handle: &SessionHandle) {
@@ -1244,4 +1286,14 @@ pub fn automontage_cancel(handle: &SessionHandle) {
 
 fn err_msg(e: FfiError) -> String {
     e.to_string()
+}
+
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
 }

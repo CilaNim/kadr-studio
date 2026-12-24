@@ -41,7 +41,9 @@ impl SoftwareReferenceRenderer {
         if w == 0 || h == 0 {
             return Err(RenderError::InvalidBuffer("zero frame dimensions".into()));
         }
-        let y_len = w * h;
+        let y_len = w
+            .checked_mul(h)
+            .ok_or_else(|| RenderError::InvalidBuffer("frame dimensions overflow".into()))?;
         if frame.y_plane.len() < y_len {
             return Err(RenderError::InvalidBuffer(format!(
                 "Y plane too short: need {y_len}, got {}",
@@ -50,14 +52,20 @@ impl SoftwareReferenceRenderer {
         }
         let cw = w.div_ceil(2);
         let ch = h.div_ceil(2);
+        let chroma_len = cw
+            .checked_mul(ch)
+            .ok_or_else(|| RenderError::InvalidBuffer("chroma dimensions overflow".into()))?;
         match frame.format {
             YuvFormat::Nv12 => {
-                if frame.u_plane.len() < cw * ch * 2 {
+                let uv_len = chroma_len.checked_mul(2).ok_or_else(|| {
+                    RenderError::InvalidBuffer("NV12 UV plane dimensions overflow".into())
+                })?;
+                if frame.u_plane.len() < uv_len {
                     return Err(RenderError::InvalidBuffer("NV12 UV plane too short".into()));
                 }
             }
             YuvFormat::I420 => {
-                if frame.u_plane.len() < cw * ch || frame.v_plane.len() < cw * ch {
+                if frame.u_plane.len() < chroma_len || frame.v_plane.len() < chroma_len {
                     return Err(RenderError::InvalidBuffer("I420 U/V plane too short".into()));
                 }
             }
@@ -231,6 +239,9 @@ impl SoftwareReferenceRenderer {
     ) {
         let w = img.width as usize;
         let h = img.height as usize;
+        if w == 0 || h == 0 || img.pixels.len() < w.saturating_mul(h) {
+            return;
+        }
         let cos_r = mask.rotation_rad.cos();
         let sin_r = mask.rotation_rad.sin();
         let key_yc = rgb_to_ycbcr_bt709(chroma.key_color_srgb);
@@ -335,9 +346,12 @@ impl SoftwareReferenceRenderer {
         if grade.bypass {
             return Ok(());
         }
-        let curves_lut = RgbCurvesLut::bake_or_identity(&grade.curves);
         let w = img.width as usize;
         let h = img.height as usize;
+        if w == 0 || h == 0 || img.pixels.len() < w.saturating_mul(h) {
+            return Ok(());
+        }
+        let curves_lut = RgbCurvesLut::bake_or_identity(&grade.curves);
         let aspect_ratio = (img.width as f32 / img.height.max(1) as f32).clamp(0.25, 4.0);
 
         img.pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
@@ -371,8 +385,9 @@ impl SoftwareReferenceRenderer {
         }
         let inv_w = 1.0 / w as f32;
         let inv_h = 1.0 / h as f32;
-        let intensity = fx.intensity.clamp(0.0, 1.0);
-        let t = fx.time_sec * fx.speed.max(0.05);
+        let sharpen = sanitize_f32(sharpen, 0.0).max(0.0);
+        let intensity = sanitize_f32(fx.intensity, 0.0).clamp(0.0, 1.0);
+        let t = sanitize_f32(fx.time_sec, 0.0) * sanitize_f32(fx.speed, 1.0).max(0.05);
 
         let sample_unsharp = |u: f32, v: f32| -> [f32; 4] {
             let c = src.sample_bilinear(u.clamp(0.0, 1.0), v.clamp(0.0, 1.0));
@@ -563,7 +578,10 @@ impl SoftwareReferenceRenderer {
         let mut out = RgbaImageF32::new(base.width, base.height);
         let w = base.width as usize;
         let h = base.height as usize;
-        let op = opacity.clamp(0.0, 1.0);
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let op = sanitize_f32(opacity, 1.0).clamp(0.0, 1.0);
         out.pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
             let v = (py as f32 + 0.5) / h as f32;
             for (px, dst) in row.iter_mut().enumerate() {
@@ -593,11 +611,14 @@ impl SoftwareReferenceRenderer {
     ) -> RgbaImageF32 {
         let w = a.width;
         let h = a.height;
-        let p = transition.progress.clamp(0.0, 1.0);
+        let mut out = RgbaImageF32::new(w, h);
+        if w == 0 || h == 0 {
+            return out;
+        }
+        let p = sanitize_f32(transition.progress, 0.0).clamp(0.0, 1.0);
         let dir_x = transition.direction_rad.cos();
         let dir_y = transition.direction_rad.sin();
         let inv_w = 1.0 / w.max(1) as f32;
-        let mut out = RgbaImageF32::new(w, h);
 
         out.pixels.par_chunks_mut(w as usize).enumerate().for_each(|(py, row)| {
             let v = (py as f32 + 0.5) / h.max(1) as f32;
@@ -814,7 +835,7 @@ impl SoftwareReferenceRenderer {
         for (txt, font) in overlays {
             Self::composite_text_overlay(&mut frame, txt, font);
         }
-        let stride = ((dst_w * dst_h) / 16384).max(1) as usize;
+        let stride = (dst_w.saturating_mul(dst_h) / 16384).max(1) as usize;
         let histogram = compute_histogram_linear(&frame, stride);
         Ok(RenderedFrame {
             image: frame,
@@ -1806,5 +1827,66 @@ fn poll_future<F: std::future::Future>(future: F) -> F::Output {
             return val;
         }
         std::thread::yield_now();
+    }
+}
+
+#[cfg(test)]
+mod zero_dim_tests {
+    use super::*;
+
+    #[test]
+    fn zero_dimension_render_passes_do_not_panic() {
+        let empty = RgbaImageF32::new(0, 0);
+        let src = RgbaImageF32::new(4, 4);
+
+        let rendered = SoftwareReferenceRenderer::render_single_clip_frame(
+            &src,
+            0,
+            0,
+            &TransformParams::default(),
+            &CanvasBg::default(),
+            &MaskParams::default(),
+            &ChromaKeyParams::default(),
+            &ColorGradeParams::default(),
+            None,
+            &FxParams::default(),
+            &[],
+        )
+        .expect("0x0 render_single_clip_frame must not panic");
+        assert_eq!(rendered.image.width, 0);
+        assert_eq!(rendered.image.height, 0);
+
+        let blended = SoftwareReferenceRenderer::composite_blend(
+            &empty,
+            &src,
+            BlendMode::Normal,
+            f32::NAN,
+        );
+        assert_eq!(blended.width, 0);
+
+        let trans = SoftwareReferenceRenderer::render_transition(
+            &empty,
+            &empty,
+            &TransitionParams {
+                transition_type: TransitionType::Dissolve,
+                progress: f32::NAN,
+                direction_rad: 0.0,
+            },
+        );
+        assert_eq!(trans.width, 0);
+
+        let fx_out = SoftwareReferenceRenderer::apply_sharpen_and_fx(
+            &src,
+            f32::NAN,
+            &FxParams {
+                fx_type: FxType::Shake,
+                intensity: f32::NAN,
+                time_sec: f32::NAN,
+                speed: f32::NAN,
+                frame_index: 0,
+            },
+        );
+        assert!(fx_out.pixels.iter().all(|p| p.iter().all(|c| c.is_finite())));
+        assert!(src.sample_bilinear(f32::NAN, f32::INFINITY).iter().all(|c| c.is_finite()));
     }
 }

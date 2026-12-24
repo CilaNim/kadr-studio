@@ -154,7 +154,7 @@ impl SpeedConfig {
 
     /// Snaps a regular speed rate to the nearest `0.05` step within `[0.1, 8.0]`.
     pub fn snap_rate_step(rate: f64) -> f64 {
-        let clamped = rate.clamp(MIN_SPEED, MAX_SPEED);
+        let clamped = sanitize_speed(rate);
         let stepped = (clamped / SPEED_STEP).round() * SPEED_STEP;
         // Round to 2 decimal places to eliminate IEEE-754 representation drift (e.g. 1.1500000000000001).
         (stepped * 100.0).round() / 100.0
