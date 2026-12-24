@@ -1,0 +1,39 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "KadrStudioAutoMontageTrainingSample",
+  "description": "One JSONL record matching CandidateSegment::to_feature_vector() (12 floats) + style_index (0..4) + target quality score in [0, 1].",
+  "type": "object",
+  "required": ["features", "style_index", "target_score"],
+  "properties": {
+    "features": {
+      "type": "array",
+      "minItems": 12,
+      "maxItems": 12,
+      "items": { "type": "number", "minimum": 0.0, "maximum": 1.0 },
+      "description": "[sharpness, motion, avg_luma, exposure_quality, shake_penalty, subject_score, speech_ratio, duration_norm, luma_center_dist, is_exposure_defect, is_blur_or_shake, is_silent]"
+    },
+    "style_index": {
+      "type": "integer",
+      "minimum": 0,
+      "maximum": 4,
+      "description": "0=dynamic_reels, 1=vlog_talking, 2=cinematic_travel, 3=beat_sync, 4=custom"
+    },
+    "target_score": {
+      "type": "number",
+      "minimum": 0.0,
+      "maximum": 1.0
+    },
+    "clip_id": {
+      "type": "string"
+    },
+    "source_in_us": {
+      "type": "integer",
+      "minimum": 0
+    },
+    "source_out_us": {
+      "type": "integer",
+      "minimum": 0
+    }
+  },
+  "additionalProperties": false
+}

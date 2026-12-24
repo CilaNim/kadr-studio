@@ -34,6 +34,14 @@ impl MonotoneSpline {
             )));
         }
 
+        for p in points {
+            if !p.x.is_finite() || !p.y.is_finite() {
+                return Err(RenderError::InvalidCurve(
+                    "curve point contains non-finite coordinate".to_string(),
+                ));
+            }
+        }
+
         let mut sorted: Vec<CurvePoint> = points
             .iter()
             .map(|p| CurvePoint {
@@ -41,14 +49,6 @@ impl MonotoneSpline {
                 y: p.y.clamp(0.0, 1.0),
             })
             .collect();
-
-        for p in &sorted {
-            if !p.x.is_finite() || !p.y.is_finite() {
-                return Err(RenderError::InvalidCurve(
-                    "curve point contains non-finite coordinate".to_string(),
-                ));
-            }
-        }
 
         sorted.sort_by(|a, b| a.x.total_cmp(&b.x));
 
@@ -240,6 +240,12 @@ impl RgbCurvesLut {
             entries,
             is_identity,
         })
+    }
+
+    /// Bake curves into a 256-entry LUT, falling back to identity if points momentarily
+    /// collapse or become invalid during interactive UI drags.
+    pub fn bake_or_identity(curves: &RgbCurves) -> Self {
+        Self::bake(curves).unwrap_or_default()
     }
 
     /// Pack into RGBA16F bytes (`256 * 8 = 2048` bytes) for uploading as a `256x1` `Rgba16Float` texture.

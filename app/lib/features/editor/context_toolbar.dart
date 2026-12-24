@@ -5,6 +5,7 @@ import 'package:flutter_riverpod/flutter_riverpod.dart';
 import '../../core/bridge.dart';
 import '../../core/models.dart';
 import '../../core/theme.dart';
+import '../automontage/automontage_sheet.dart';
 
 /// Bottom contextual toolbar strictly locked to 64px height across all selection
 /// states (None / Video / Audio / Text / Sticker) to prevent vertical layout jumps.
@@ -112,8 +113,13 @@ class ContextToolbar extends ConsumerWidget {
         ),
         _ToolbarItem(
           icon: Icons.auto_awesome_outlined,
-          label: strings.aiTools,
-          onTap: () => openPanel(EditorPanel.overlay),
+          label: strings.autoMontage,
+          busy: snap.isBusy('automontage'),
+          onTap: () => showModalBottomSheet<void>(
+            context: context,
+            isScrollControlled: true,
+            builder: (_) => const AutoMontageSheet(),
+          ),
         ),
       ]);
     } else if (selected.kind == ClipKind.audio || selected.kind == ClipKind.voiceover) {
@@ -240,6 +246,7 @@ class ContextToolbar extends ConsumerWidget {
           icon: Icons.fast_rewind_rounded,
           label: strings.reverse,
           active: selected.reversed,
+          busy: snap.isBusy('reverse'),
           onTap: () => bridge.toggleReverseSelected(),
         ),
         _ToolbarItem(
@@ -296,6 +303,7 @@ class _ToolbarItem {
     required this.onTap,
     this.active = false,
     this.danger = false,
+    this.busy = false,
   });
 
   final IconData icon;
@@ -303,6 +311,7 @@ class _ToolbarItem {
   final VoidCallback onTap;
   final bool active;
   final bool danger;
+  final bool busy;
 }
 
 class _ToolbarButton extends StatelessWidget {
@@ -327,7 +336,17 @@ class _ToolbarButton extends StatelessWidget {
         child: Column(
           mainAxisAlignment: MainAxisAlignment.center,
           children: [
-            Icon(item.icon, size: 20, color: fg),
+            if (item.busy)
+              SizedBox(
+                width: 18,
+                height: 18,
+                child: CircularProgressIndicator(
+                  strokeWidth: 2,
+                  color: fg,
+                ),
+              )
+            else
+              Icon(item.icon, size: 20, color: fg),
             const SizedBox(height: 3),
             Text(
               item.label,

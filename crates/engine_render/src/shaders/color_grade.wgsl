@@ -12,7 +12,7 @@ struct ColorGradeUniform {
     adjust2: vec4<f32>,
     // (lut_intensity, lut_enabled, bypass, frame_index)
     flags: vec4<f32>,
-    // (curves_enabled, hsl_enabled, lut_size, _pad)
+    // (curves_enabled, hsl_enabled, lut_size, aspect_ratio)
     flags2: vec4<f32>,
     // 8 channels packed as 2 vec4s each
     hsl_hue: array<vec4<f32>, 2>,
@@ -247,13 +247,13 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         rgb = clamp(0.18 * pow(max(rgb / 0.18, vec3<f32>(1e-6)), vec3<f32>(k)), vec3<f32>(0.0), vec3<f32>(4.0));
     }
 
-    // 4. Highlights & Shadows
+    // 4. Highlights & Shadows (Rec.709 linear luma)
     let highs = params.adjust1.w;
     let shads = params.adjust2.x;
     if (abs(highs) > 1e-6 || abs(shads) > 1e-6) {
         let l = rec709_luma(rgb);
-        let sh_w = 1.0 - smoothstep(0.05, 0.55, l);
-        let hi_w = smoothstep(0.35, 0.95, l);
+        let sh_w = 1.0 - smoothstep(0.0, 0.55, l);
+        let hi_w = smoothstep(0.45, 1.0, l);
         rgb = rgb * max(1.0 + shads * 0.55 * sh_w + highs * 0.55 * hi_w, 0.1);
     }
 
@@ -329,20 +329,26 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
         srgb_to_linear_ch(srgb.b),
     );
 
-    // 9. Vignette
+    // 9. Aspect-ratio-aware elliptical vignette
     let vig_amt = params.adjust2.z;
     if (abs(vig_amt) > 1e-6) {
-        let d = length(in.uv - vec2<f32>(0.5)) * 1.4142135;
+        let aspect = max(params.flags2.w, 0.25);
+        let dv = in.uv - vec2<f32>(0.5);
+        let scaled = vec2<f32>(dv.x * aspect, dv.y);
+        let norm = max(0.5 * sqrt(aspect * aspect + 1.0), 1e-4);
+        let d = length(scaled) / norm;
         let vig = smoothstep(0.35, 1.05, d);
         out_rgb = out_rgb * clamp(1.0 - vig_amt * 0.85 * vig, 0.0, 2.0);
     }
 
-    // 10. Deterministic frame-seeded Film Grain
+    // 10. Deterministic midtone-blended frame-seeded Film Grain
     let grain = params.adjust2.w;
     if (grain > 1e-6) {
+        let mid_w = clamp(1.0 - abs(2.0 * rec709_luma(out_rgb) - 1.0), 0.15, 1.0);
         let n = grain_noise(vec2<u32>(u32(in.pos.x), u32(in.pos.y)), u32(params.flags.w));
-        out_rgb = clamp(out_rgb + vec3<f32>(n * grain * 0.06), vec3<f32>(0.0), vec3<f32>(1.0));
+        out_rgb = out_rgb + vec3<f32>(n * grain * 0.06 * mid_w);
     }
 
+    out_rgb = clamp(out_rgb, vec3<f32>(0.0), vec3<f32>(1.0));
     return vec4<f32>(out_rgb, base.a);
 }

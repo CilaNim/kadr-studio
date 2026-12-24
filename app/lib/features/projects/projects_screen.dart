@@ -5,6 +5,7 @@ import '../../core/bridge.dart';
 import '../../core/l10n.dart';
 import '../../core/models.dart';
 import '../../core/theme.dart';
+import '../automontage/automontage_sheet.dart';
 import '../editor/editor_screen.dart';
 import '../timeline/timeline_math.dart';
 
@@ -77,7 +78,8 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
         icon: const Icon(Icons.add_rounded),
         label: Text(strings.newProject, style: const TextStyle(fontWeight: FontWeight.w700)),
       ),
-      body: Column(
+      body: SafeArea(
+        child: Column(
         children: [
           if (snap.recoveryInfo != null)
             Container(
@@ -130,6 +132,59 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
               ),
             ),
           Padding(
+            padding: const EdgeInsets.fromLTRB(16, 4, 16, 6),
+            child: InkWell(
+              borderRadius: BorderRadius.circular(KadrSpacing.radiusMd),
+              onTap: () {
+                showModalBottomSheet<void>(
+                  context: context,
+                  isScrollControlled: true,
+                  builder: (_) => const AutoMontageSheet(openEditorOnFinish: true),
+                );
+              },
+              child: Container(
+                padding: const EdgeInsets.all(12),
+                decoration: BoxDecoration(
+                  gradient: const LinearGradient(
+                    colors: [Color(0xFF2B2512), Color(0xFF1A1F26)],
+                  ),
+                  borderRadius: BorderRadius.circular(KadrSpacing.radiusMd),
+                  border: Border.all(color: KadrColors.accentYellow.withOpacity(0.55)),
+                ),
+                child: Row(
+                  children: [
+                    Container(
+                      width: 38,
+                      height: 38,
+                      decoration: BoxDecoration(
+                        color: KadrColors.accentYellow,
+                        borderRadius: BorderRadius.circular(9),
+                      ),
+                      child: const Icon(Icons.auto_awesome_rounded, color: KadrColors.canvas, size: 22),
+                    ),
+                    const SizedBox(width: 12),
+                    Expanded(
+                      child: Column(
+                        crossAxisAlignment: CrossAxisAlignment.start,
+                        children: [
+                          Text(
+                            strings.autoMontage,
+                            style: const TextStyle(fontSize: 14, fontWeight: FontWeight.w700),
+                          ),
+                          Text(
+                            strings.autoMontageSub,
+                            style: const TextStyle(color: KadrColors.textSecondary, fontSize: 11),
+                          ),
+                        ],
+                      ),
+                    ),
+                    const Icon(Icons.chevron_right_rounded, color: KadrColors.accentYellow),
+                  ],
+                ),
+              ),
+            ),
+          ),
+          Padding(
             padding: const EdgeInsets.symmetric(horizontal: 16, vertical: 6),
             child: Row(
               children: [
@@ -153,6 +208,7 @@ class _ProjectsScreenState extends ConsumerState<ProjectsScreen> {
                 : _buildTemplateGrid(snap.templates, strings, bridge),
           ),
         ],
+      ),
       ),
     );
   }

@@ -9,6 +9,10 @@ use std::sync::Arc;
 use engine_audio::{
     BeatDensity, BeatMarker, CountdownState, MipLevel, SfxCatalogEntry, SfxPresetId, WaveformPeak,
 };
+use engine_automontage::{
+    AutoMontageConfig, AutoMontagePresetInfo, AutoMontageProgress, AutoMontageSummary,
+    MusicTrackInput, SourceMediaInput, SubtitleSegmentInput,
+};
 use engine_media::{
     AssetsManifest, BatchFontImportReport, ExportProgress, ExportSettings, FontEntry,
     MemoryPressure, ModelEntry, ModelStatus, ProxyStatus, ResolveMode, StickerEntry, SubtitleCue,
@@ -1100,6 +1104,51 @@ pub fn ml_cutout_render_preview(
         bypass_color_grade,
         frame_index,
     ))
+}
+
+// ---------------------------------------------------------------------------
+// On-Device AI Auto-Montage
+// ---------------------------------------------------------------------------
+
+pub fn automontage_presets(handle: &SessionHandle) -> Vec<AutoMontagePresetInfo> {
+    handle.inner.automontage_presets()
+}
+
+pub fn automontage_run<F>(
+    handle: &SessionHandle,
+    config: AutoMontageConfig,
+    sources: Vec<SourceMediaInput>,
+    music: Option<MusicTrackInput>,
+    subtitles: Option<Vec<SubtitleSegmentInput>>,
+    now_ms: u64,
+    on_progress: F,
+) -> Result<AutoMontageSummary, String>
+where
+    F: FnMut(AutoMontageProgress),
+{
+    handle.map(handle.inner.automontage_run(
+        &config,
+        &sources,
+        music.as_ref(),
+        subtitles.as_deref(),
+        now_ms,
+        on_progress,
+    ))
+}
+
+pub fn automontage_reroll<F>(
+    handle: &SessionHandle,
+    now_ms: u64,
+    on_progress: F,
+) -> Result<AutoMontageSummary, String>
+where
+    F: FnMut(AutoMontageProgress),
+{
+    handle.map(handle.inner.automontage_reroll(now_ms, on_progress))
+}
+
+pub fn automontage_cancel(handle: &SessionHandle) {
+    handle.inner.automontage_cancel();
 }
 
 fn err_msg(e: FfiError) -> String {

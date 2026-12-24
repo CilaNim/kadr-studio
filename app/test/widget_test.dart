@@ -4,8 +4,10 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:kadr_studio/core/bridge.dart';
 import 'package:kadr_studio/core/models.dart';
 import 'package:kadr_studio/core/theme.dart';
+import 'package:kadr_studio/features/automontage/automontage_sheet.dart';
 import 'package:kadr_studio/features/color/color_panel.dart';
 import 'package:kadr_studio/features/editor/context_toolbar.dart';
+import 'package:kadr_studio/features/editor/editor_screen.dart';
 import 'package:kadr_studio/features/export/export_sheet.dart';
 import 'package:kadr_studio/features/ml/ml_models_sheet.dart';
 import 'package:kadr_studio/features/speed/speed_panel.dart';
@@ -214,8 +216,9 @@ void main() {
       expect(find.textContaining('MB'), findsOneWidget);
     });
 
-    testWidgets('ml models sheet lists all 5 on-demand models', (tester) async {
+    testWidgets('ml models sheet lists all 6 on-demand models', (tester) async {
       final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
       await tester.pumpWidget(
         ProviderScope(
           overrides: [engineBridgeProvider.overrideWithValue(bridge)],
@@ -231,6 +234,138 @@ void main() {
       expect(find.text('RVM Auto Cutout'), findsOneWidget);
       await tester.scrollUntilVisible(find.text('Selfie Segmentation'), 120);
       expect(find.text('Selfie Segmentation'), findsOneWidget);
+      await tester.scrollUntilVisible(find.text('Auto-Montage Scorer'), 120);
+      expect(find.text('Auto-Montage Scorer'), findsOneWidget);
+    });
+
+    testWidgets('aspect/background/fps sheet updates live without closing', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const EditorScreen(),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.textContaining('9:16'));
+      await tester.pumpAndSettle();
+
+      await tester.tap(find.text('16:9'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.aspectRatio, KadrAspectRatio.r16x9);
+      // Sheet stays open for instant switching
+      expect(find.text('Градиент'), findsOneWidget);
+
+      await tester.tap(find.text('Градиент'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.canvasBackground.kind, CanvasBgKind.gradient);
+
+      await tester.tap(find.text('60'));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.fps, 60);
+    });
+
+    testWidgets('ColorPanel Cancel rolls back and Done commits single undo step', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: ColorPanel()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final clipId = bridge.snapshot.selectedClipId!;
+      expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.0);
+
+      // Mutate inside edit session then Cancel -> rolled back, no undo step
+      await bridge.setColorGrade(
+        clipId,
+        const ColorGrade(adjust: ColorAdjust(exposure: 0.5)),
+      );
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.5);
+
+      await tester.tap(find.byIcon(Icons.close_rounded));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.0);
+      expect(bridge.snapshot.canUndo, false);
+
+      // Start new session, make two edits, Done -> single undo step
+      bridge.beginEditSession();
+      await bridge.setColorGrade(
+        clipId,
+        const ColorGrade(adjust: ColorAdjust(exposure: 0.3)),
+      );
+      await bridge.setColorGrade(
+        clipId,
+        const ColorGrade(adjust: ColorAdjust(exposure: 0.7)),
+      );
+      bridge.commitEditSession();
+      expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.7);
+      expect(bridge.snapshot.canUndo, true);
+      await bridge.undo();
+      expect(bridge.snapshot.selectedClip!.colorGrade.adjust.exposure, 0.0);
+    });
+
+    test('RGB curves channel switch preserves all 4 channels independently', () {
+      const base = RgbCurves();
+      final edited = base
+          .withChannel(
+            CurveChannel.red,
+            const [CurvePoint(0, 0), CurvePoint(0.5, 0.7), CurvePoint(1, 1)],
+          )
+          .withChannel(
+            CurveChannel.blue,
+            const [CurvePoint(0, 0), CurvePoint(0.5, 0.3), CurvePoint(1, 1)],
+          );
+      expect(edited.master.length, 2);
+      expect(edited.red.length, 3);
+      expect(edited.green.length, 2);
+      expect(edited.blue.length, 3);
+      expect(edited.red[1].y, 0.7);
+      expect(edited.blue[1].y, 0.3);
+    });
+
+    testWidgets('Auto-Montage builds cut, re-rolls seed, and supports single Undo', (tester) async {
+      final bridge = KadrEngineBridge();
+      addTearDown(bridge.dispose);
+      final initialCount = bridge.snapshot.mainClips.length;
+
+      await tester.pumpWidget(
+        ProviderScope(
+          overrides: [engineBridgeProvider.overrideWithValue(bridge)],
+          child: MaterialApp(
+            theme: buildKadrDarkTheme(),
+            home: const Scaffold(body: AutoMontageSheet()),
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(find.text('Собрать ролик'));
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pumpAndSettle();
+
+      expect(bridge.snapshot.autoMontageProgress.completed, true);
+      final firstSeed = bridge.snapshot.autoMontageProgress.lastSeed;
+      expect(bridge.snapshot.mainClips.length, greaterThan(0));
+
+      await tester.tap(find.text('Другой вариант (Re-roll)'));
+      await tester.pump(const Duration(milliseconds: 800));
+      await tester.pumpAndSettle();
+      expect(bridge.snapshot.autoMontageProgress.lastSeed, firstSeed + 1);
+
+      // Single Undo rolls back the rerolled montage, second Undo back to initial clips
+      await bridge.undo();
+      await bridge.undo();
+      expect(bridge.snapshot.mainClips.length, initialCount);
     });
   });
 }

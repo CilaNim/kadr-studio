@@ -1,0 +1,20 @@
+[package]
+name = "engine_automontage"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+ort-native = ["engine_ml/ort-native", "dep:ort"]
+
+[dependencies]
+engine_timeline = { path = "../engine_timeline" }
+engine_audio = { path = "../engine_audio" }
+engine_ml = { path = "../engine_ml" }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tracing.workspace = true
+uuid.workspace = true
+ort = { version = "2.0.0-rc.9", optional = true, default-features = false, features = ["load-dynamic"] }

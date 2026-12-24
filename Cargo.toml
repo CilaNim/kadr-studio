@@ -6,6 +6,7 @@ members = [
     "crates/engine_audio",
     "crates/engine_media",
     "crates/engine_ml",
+    "crates/engine_automontage",
     "crates/kadr_ffi",
 ]
 

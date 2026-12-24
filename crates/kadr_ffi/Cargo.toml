@@ -18,6 +18,7 @@ engine_render = { path = "../engine_render" }
 engine_audio = { path = "../engine_audio" }
 engine_media = { path = "../engine_media" }
 engine_ml = { path = "../engine_ml" }
+engine_automontage = { path = "../engine_automontage" }
 
 serde.workspace = true
 serde_json.workspace = true

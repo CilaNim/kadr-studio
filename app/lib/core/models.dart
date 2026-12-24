@@ -168,6 +168,223 @@ enum SfxPresetId {
 
 enum AssetPackKind { font, lutCube, stickerPack, sfxPack, titlePack }
 
+enum AutoMontageStyleKind {
+  dynamicReels,
+  vlogTalking,
+  cinematicTravel,
+  beatSync,
+  custom,
+}
+
+enum AutoMontageStage {
+  idle,
+  analyzingVideo,
+  analyzingAudio,
+  scoring,
+  assembling,
+  complete,
+  cancelled,
+}
+
+class AutoMontagePresetMeta {
+  const AutoMontagePresetMeta({
+    required this.style,
+    required this.nameRu,
+    required this.nameEn,
+    required this.descRu,
+    required this.descEn,
+    required this.cutPace,
+    required this.transitionFrequency,
+    required this.autoColorBalance,
+    required this.autoSpeedRamp,
+    required this.trimSilence,
+    required this.autoSubtitles,
+  });
+
+  final AutoMontageStyleKind style;
+  final String nameRu;
+  final String nameEn;
+  final String descRu;
+  final String descEn;
+  final double cutPace;
+  final double transitionFrequency;
+  final bool autoColorBalance;
+  final bool autoSpeedRamp;
+  final bool trimSilence;
+  final bool autoSubtitles;
+}
+
+const List<AutoMontagePresetMeta> kAutoMontagePresets = [
+  AutoMontagePresetMeta(
+    style: AutoMontageStyleKind.dynamicReels,
+    nameRu: 'Динамичный Reels',
+    nameEn: 'Dynamic Reels',
+    descRu: 'Быстрые склейки, зум и рампы скорости',
+    descEn: 'Fast cuts, zooms, and speed ramps',
+    cutPace: 0.82,
+    transitionFrequency: 0.45,
+    autoColorBalance: true,
+    autoSpeedRamp: true,
+    trimSilence: true,
+    autoSubtitles: false,
+  ),
+  AutoMontagePresetMeta(
+    style: AutoMontageStyleKind.vlogTalking,
+    nameRu: 'Влог / Речь',
+    nameEn: 'Talking Vlog',
+    descRu: 'Вырезка пауз и автосубтитры',
+    descEn: 'Silence trimming with auto subtitles',
+    cutPace: 0.48,
+    transitionFrequency: 0.15,
+    autoColorBalance: true,
+    autoSpeedRamp: false,
+    trimSilence: true,
+    autoSubtitles: true,
+  ),
+  AutoMontagePresetMeta(
+    style: AutoMontageStyleKind.cinematicTravel,
+    nameRu: 'Кино / Путешествия',
+    nameEn: 'Cinematic Travel',
+    descRu: 'Плавные наплывы, мягкий цвет и длинные планы',
+    descEn: 'Smooth dissolves, balanced color, longer shots',
+    cutPace: 0.28,
+    transitionFrequency: 0.65,
+    autoColorBalance: true,
+    autoSpeedRamp: true,
+    trimSilence: false,
+    autoSubtitles: false,
+  ),
+  AutoMontagePresetMeta(
+    style: AutoMontageStyleKind.beatSync,
+    nameRu: 'Под бит',
+    nameEn: 'Beat Sync',
+    descRu: 'Склейки строго в сильные доли музыки',
+    descEn: 'Cuts locked strictly to music beats',
+    cutPace: 0.72,
+    transitionFrequency: 0.55,
+    autoColorBalance: true,
+    autoSpeedRamp: true,
+    trimSilence: false,
+    autoSubtitles: false,
+  ),
+  AutoMontagePresetMeta(
+    style: AutoMontageStyleKind.custom,
+    nameRu: 'Свой стиль',
+    nameEn: 'Custom',
+    descRu: 'Ручная настройка темпа, переходов и эффектов',
+    descEn: 'Manual pace, transitions, and toggles',
+    cutPace: 0.55,
+    transitionFrequency: 0.35,
+    autoColorBalance: true,
+    autoSpeedRamp: false,
+    trimSilence: false,
+    autoSubtitles: false,
+  ),
+];
+
+class AutoMontageRequest {
+  const AutoMontageRequest({
+    this.style = AutoMontageStyleKind.dynamicReels,
+    this.targetDurationUs = 30000000,
+    this.cutPace = 0.75,
+    this.transitionFrequency = 0.4,
+    this.autoColorBalance = true,
+    this.autoSpeedRamp = true,
+    this.trimSilence = true,
+    this.autoSubtitles = false,
+    this.seed = 42,
+    this.mediaPaths = const [],
+    this.musicPath,
+  });
+
+  final AutoMontageStyleKind style;
+
+  /// Target duration in microseconds (0 = Auto from source clips).
+  final int targetDurationUs;
+  final double cutPace;
+  final double transitionFrequency;
+  final bool autoColorBalance;
+  final bool autoSpeedRamp;
+  final bool trimSilence;
+  final bool autoSubtitles;
+  final int seed;
+  final List<String> mediaPaths;
+  final String? musicPath;
+
+  AutoMontageRequest copyWith({
+    AutoMontageStyleKind? style,
+    int? targetDurationUs,
+    double? cutPace,
+    double? transitionFrequency,
+    bool? autoColorBalance,
+    bool? autoSpeedRamp,
+    bool? trimSilence,
+    bool? autoSubtitles,
+    int? seed,
+    List<String>? mediaPaths,
+    String? musicPath,
+    bool clearMusic = false,
+  }) {
+    return AutoMontageRequest(
+      style: style ?? this.style,
+      targetDurationUs: targetDurationUs ?? this.targetDurationUs,
+      cutPace: cutPace ?? this.cutPace,
+      transitionFrequency: transitionFrequency ?? this.transitionFrequency,
+      autoColorBalance: autoColorBalance ?? this.autoColorBalance,
+      autoSpeedRamp: autoSpeedRamp ?? this.autoSpeedRamp,
+      trimSilence: trimSilence ?? this.trimSilence,
+      autoSubtitles: autoSubtitles ?? this.autoSubtitles,
+      seed: seed ?? this.seed,
+      mediaPaths: mediaPaths ?? this.mediaPaths,
+      musicPath: clearMusic ? null : (musicPath ?? this.musicPath),
+    );
+  }
+
+  Map<String, Object?> toJson() => {
+        'style': style.name,
+        'target_duration_us': targetDurationUs,
+        'cut_pace': cutPace,
+        'transition_frequency': transitionFrequency,
+        'auto_color_balance': autoColorBalance,
+        'auto_speed_ramp': autoSpeedRamp,
+        'trim_silence': trimSilence,
+        'auto_subtitles': autoSubtitles,
+        'seed': seed,
+        'media_paths': mediaPaths,
+        'music_path': musicPath,
+      };
+}
+
+class AutoMontageProgressState {
+  const AutoMontageProgressState({
+    this.running = false,
+    this.completed = false,
+    this.cancelled = false,
+    this.stage = AutoMontageStage.idle,
+    this.fraction = 0.0,
+    this.messageRu = '',
+    this.messageEn = '',
+    this.lastSeed = 42,
+    this.clipCount = 0,
+    this.subtitleCount = 0,
+    this.beatCount = 0,
+    this.usedOnnx = false,
+  });
+
+  final bool running;
+  final bool completed;
+  final bool cancelled;
+  final AutoMontageStage stage;
+  final double fraction;
+  final String messageRu;
+  final String messageEn;
+  final int lastSeed;
+  final int clipCount;
+  final int subtitleCount;
+  final int beatCount;
+  final bool usedOnnx;
+}
+
 class CutoutConfig {
   const CutoutConfig({
     this.enabled = false,
@@ -1450,6 +1667,9 @@ class EngineSnapshot {
     this.transcribeProgress = 0.0,
     this.cutoutCacheMb = 0.0,
     this.exportProgress = const ExportProgress(),
+    this.busyActions = const {},
+    this.autoMontageProgress = const AutoMontageProgressState(),
+    this.lastAutoMontageRequest,
     this.previewTextureId,
     this.lastCommand,
     this.lastError,
@@ -1485,9 +1705,14 @@ class EngineSnapshot {
   final double transcribeProgress;
   final double cutoutCacheMb;
   final ExportProgress exportProgress;
+  final Set<String> busyActions;
+  final AutoMontageProgressState autoMontageProgress;
+  final AutoMontageRequest? lastAutoMontageRequest;
   final int? previewTextureId;
   final String? lastCommand;
   final String? lastError;
+
+  bool isBusy(String action) => busyActions.contains(action);
 
   double get totalModelDiskMb {
     double sum = 0;
@@ -1600,6 +1825,9 @@ class EngineSnapshot {
     double? transcribeProgress,
     double? cutoutCacheMb,
     ExportProgress? exportProgress,
+    Set<String>? busyActions,
+    AutoMontageProgressState? autoMontageProgress,
+    AutoMontageRequest? lastAutoMontageRequest,
     int? previewTextureId,
     String? lastCommand,
     String? lastError,
@@ -1636,6 +1864,9 @@ class EngineSnapshot {
       transcribeProgress: transcribeProgress ?? this.transcribeProgress,
       cutoutCacheMb: cutoutCacheMb ?? this.cutoutCacheMb,
       exportProgress: exportProgress ?? this.exportProgress,
+      busyActions: busyActions ?? this.busyActions,
+      autoMontageProgress: autoMontageProgress ?? this.autoMontageProgress,
+      lastAutoMontageRequest: lastAutoMontageRequest ?? this.lastAutoMontageRequest,
       previewTextureId: previewTextureId ?? this.previewTextureId,
       lastCommand: lastCommand ?? this.lastCommand,
       lastError: clearError ? null : (lastError ?? this.lastError),

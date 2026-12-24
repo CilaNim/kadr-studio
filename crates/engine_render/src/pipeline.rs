@@ -335,9 +335,10 @@ impl SoftwareReferenceRenderer {
         if grade.bypass {
             return Ok(());
         }
-        let curves_lut = RgbCurvesLut::bake(&grade.curves)?;
+        let curves_lut = RgbCurvesLut::bake_or_identity(&grade.curves);
         let w = img.width as usize;
         let h = img.height as usize;
+        let aspect_ratio = (img.width as f32 / img.height.max(1) as f32).clamp(0.25, 4.0);
 
         img.pixels.par_chunks_mut(w).enumerate().for_each(|(py, row)| {
             let v = (py as f32 + 0.5) / h as f32;
@@ -348,6 +349,7 @@ impl SoftwareReferenceRenderer {
                     [u, v],
                     px as u32,
                     py as u32,
+                    aspect_ratio,
                     grade,
                     &curves_lut,
                     lut3d,
@@ -1019,11 +1021,21 @@ pub fn build_transform_uniform(
     }
 }
 
-/// Build the 16-byte aligned `ColorGradeUniform` matching `color_grade.wgsl`.
+/// Build the 16-byte aligned `ColorGradeUniform` matching `color_grade.wgsl` (default 1:1 aspect).
 pub fn build_color_grade_uniform(
     grade: &ColorGradeParams,
     curves_enabled: bool,
     lut_size: usize,
+) -> ColorGradeUniform {
+    build_color_grade_uniform_with_aspect(grade, curves_enabled, lut_size, 1.0)
+}
+
+/// Build the 16-byte aligned `ColorGradeUniform` with explicit frame `aspect_ratio` (`width / height`).
+pub fn build_color_grade_uniform_with_aspect(
+    grade: &ColorGradeParams,
+    curves_enabled: bool,
+    lut_size: usize,
+    aspect_ratio: f32,
 ) -> ColorGradeUniform {
     let mut hsl_hue = [[0.0f32; 4]; 2];
     let mut hsl_sat = [[0.0f32; 4]; 2];
@@ -1033,6 +1045,12 @@ pub fn build_color_grade_uniform(
         hsl_sat[i / 4][i % 4] = ch.saturation;
         hsl_lum[i / 4][i % 4] = ch.luminance;
     }
+
+    let aspect = if aspect_ratio.is_finite() {
+        aspect_ratio.clamp(0.25, 4.0)
+    } else {
+        1.0
+    };
 
     ColorGradeUniform {
         adjust0: [
@@ -1063,7 +1081,7 @@ pub fn build_color_grade_uniform(
             if curves_enabled { 1.0 } else { 0.0 },
             if grade.hsl.is_identity() { 0.0 } else { 1.0 },
             lut_size as f32,
-            0.0,
+            aspect,
         ],
         hsl_hue,
         hsl_sat,
@@ -1287,7 +1305,7 @@ impl RenderGraph {
 
         let identity_curves = RgbCurvesLut::default();
         let identity_curves_tex = create_curves_texture(&device, &queue, &identity_curves);
-        let identity_lut = Lut3D::identity(17).expect("17 is a valid LUT size");
+        let identity_lut = Lut3D::generate_17("Identity 17", |rgb| rgb);
         let identity_lut3d_tex = create_lut3d_texture(&device, &queue, &identity_lut);
 
         Self {
@@ -1327,7 +1345,7 @@ impl RenderGraph {
         })
     }
 
-    /// Run a single color-grade pass into a new `Rgba16Float` target texture.
+    /// Run a single color-grade pass into a new `Rgba16Float` target texture (1:1 aspect fallback).
     pub fn pass_color_grade(
         &self,
         encoder: &mut wgpu::CommandEncoder,
@@ -1337,6 +1355,21 @@ impl RenderGraph {
         curves: Option<&RgbCurvesLut>,
         lut3d: Option<&Lut3D>,
     ) {
+        self.pass_color_grade_with_aspect(encoder, src_view, dst_view, grade, curves, lut3d, 1.0);
+    }
+
+    /// Run a single color-grade pass with explicit frame `aspect_ratio` for elliptical vignette parity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn pass_color_grade_with_aspect(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        src_view: &wgpu::TextureView,
+        dst_view: &wgpu::TextureView,
+        grade: &ColorGradeParams,
+        curves: Option<&RgbCurvesLut>,
+        lut3d: Option<&Lut3D>,
+        aspect_ratio: f32,
+    ) {
         let custom_curves = curves.map(|c| create_curves_texture(&self.device, &self.queue, c));
         let custom_lut = lut3d.map(|l| create_lut3d_texture(&self.device, &self.queue, l));
 
@@ -1345,7 +1378,8 @@ impl RenderGraph {
         let curves_enabled = curves.map(|c| !c.is_identity).unwrap_or(false);
         let lut_size = lut3d.map(|l| l.size).unwrap_or(17);
 
-        let uniform = build_color_grade_uniform(grade, curves_enabled, lut_size);
+        let uniform =
+            build_color_grade_uniform_with_aspect(grade, curves_enabled, lut_size, aspect_ratio);
         let ubuf = create_uniform_buffer(&self.device, "color_grade_u", bytemuck::bytes_of(&uniform));
 
         let curves_view = curves_tex.create_view(&wgpu::TextureViewDescriptor::default());

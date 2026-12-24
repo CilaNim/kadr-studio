@@ -8,11 +8,35 @@ import '../../core/theme.dart';
 /// Complete audio panel: Volume 0–200%, visual Fade In/Out slope, Extract Audio,
 /// Manual & Auto-Beats (Low/Medium/High) + Beat Snap toggle, Denoise 0–100%,
 /// Voice Changer 5 presets, Voiceover 3-2-1 recorder, and Audio Keyframes +◆/-◆.
-class AudioPanel extends ConsumerWidget {
+class AudioPanel extends ConsumerStatefulWidget {
   const AudioPanel({super.key});
 
   @override
-  Widget build(BuildContext context, WidgetRef ref) {
+  ConsumerState<AudioPanel> createState() => _AudioPanelState();
+}
+
+class _AudioPanelState extends ConsumerState<AudioPanel> {
+  KadrEngineBridge? _bridge;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (mounted) {
+        _bridge = ref.read(engineBridgeProvider);
+        _bridge?.beginEditSession();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _bridge?.commitEditSession();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
     final snap = ref.watch(currentSnapshotProvider);
     final strings = ref.watch(stringsProvider);
     final bridge = ref.read(engineBridgeProvider);
@@ -51,10 +75,25 @@ class AudioPanel extends ConsumerWidget {
                     ),
                   ),
                 IconButton(
+                  tooltip: strings.cancel,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.close_rounded, color: KadrColors.textSecondary, size: 20),
+                  onPressed: () {
+                    bridge.cancelEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: strings.confirm,
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
                   icon: const Icon(Icons.check_rounded, color: KadrColors.accentYellow, size: 22),
-                  onPressed: () => ref.read(activePanelProvider.notifier).state = EditorPanel.none,
+                  onPressed: () {
+                    bridge.commitEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
                 ),
               ],
             ),

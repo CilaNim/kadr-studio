@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
 use engine_audio::{
@@ -9,6 +9,11 @@ use engine_audio::{
     snap_to_beat as audio_snap_to_beat, synthesize_sfx_pcm, synthesize_sfx_wav, BeatDensity,
     BeatMarker, BeatMarkerList, CountdownState, MipLevel, SfxCatalogEntry, SfxPresetId,
     VoiceChangerPreset as AudioVoiceChanger, VoiceoverRecorder, WaveformMipmap, WaveformPeak,
+};
+use engine_automontage::{
+    apply_plan_to_project, list_presets as automontage_list_presets, run_automontage,
+    AutoMontageConfig, AutoMontagePresetInfo, AutoMontageProgress, AutoMontageSummary,
+    MusicTrackInput, SourceMediaInput, SubtitleSegmentInput,
 };
 use engine_media::{
     estimate_file_size_mb, import_fonts_batch, parse_assets_manifest, parse_srt, parse_srt_file,
@@ -153,6 +158,9 @@ pub struct EditorSession {
     cutout_engine: Arc<AutoCutoutEngine>,
     cutout_cancel: Arc<AtomicBool>,
     whisper_cancel: Arc<AtomicBool>,
+    automontage_cancel: Arc<AtomicBool>,
+    automontage_last_seed: AtomicU64,
+    automontage_last_request: Arc<RwLock<Option<CachedAutoMontageRequest>>>,
     user_fonts_dir: PathBuf,
     lut_cache: Arc<RwLock<HashMap<String, Lut3D>>>,
     waveforms: Arc<RwLock<HashMap<MediaId, WaveformMipmap>>>,
@@ -204,6 +212,9 @@ impl EditorSession {
             cutout_engine,
             cutout_cancel: Arc::new(AtomicBool::new(false)),
             whisper_cancel: Arc::new(AtomicBool::new(false)),
+            automontage_cancel: Arc::new(AtomicBool::new(false)),
+            automontage_last_seed: AtomicU64::new(0),
+            automontage_last_request: Arc::new(RwLock::new(None)),
             user_fonts_dir: config.user_fonts_dir,
             lut_cache: Arc::new(RwLock::new(HashMap::new())),
             waveforms: Arc::new(RwLock::new(HashMap::new())),
@@ -1382,6 +1393,85 @@ impl EditorSession {
     }
 
     // -----------------------------------------------------------------------
+    // On-Device AI Auto-Montage
+    // -----------------------------------------------------------------------
+
+    pub fn automontage_presets(&self) -> Vec<AutoMontagePresetInfo> {
+        automontage_list_presets()
+    }
+
+    pub fn automontage_run<F>(
+        &self,
+        config: &AutoMontageConfig,
+        sources: &[SourceMediaInput],
+        music: Option<&MusicTrackInput>,
+        subtitles: Option<&[SubtitleSegmentInput]>,
+        now_ms: u64,
+        mut on_progress: F,
+    ) -> FfiResult<AutoMontageSummary>
+    where
+        F: FnMut(AutoMontageProgress),
+    {
+        self.automontage_cancel.store(false, Ordering::Release);
+        let plan = run_automontage(
+            config,
+            sources,
+            music,
+            subtitles,
+            &self.automontage_cancel,
+            &mut on_progress,
+        )?;
+        self.automontage_last_seed
+            .store(plan.seed, Ordering::Release);
+        *self.automontage_last_request.write() = Some(CachedAutoMontageRequest {
+            config: config.clone(),
+            sources: sources.to_vec(),
+            music: music.cloned(),
+            subtitles: subtitles.map(<[SubtitleSegmentInput]>::to_vec),
+        });
+        let mut proj = self.project.write();
+        let mut stack = self.commands.write();
+        let summary = apply_plan_to_project(&mut proj, &mut stack, &plan)?;
+        proj.modified_at_epoch_ms = now_ms;
+        drop(stack);
+        drop(proj);
+        self.autosave.write().mark_dirty(now_ms);
+        Ok(summary)
+    }
+
+    pub fn automontage_reroll<F>(
+        &self,
+        now_ms: u64,
+        on_progress: F,
+    ) -> FfiResult<AutoMontageSummary>
+    where
+        F: FnMut(AutoMontageProgress),
+    {
+        let mut req = self
+            .automontage_last_request
+            .read()
+            .clone()
+            .ok_or_else(|| FfiError::NotFound("no previous auto-montage run to reroll".into()))?;
+        let next_seed = self
+            .automontage_last_seed
+            .load(Ordering::Acquire)
+            .wrapping_add(1);
+        req.config.seed = next_seed;
+        self.automontage_run(
+            &req.config,
+            &req.sources,
+            req.music.as_ref(),
+            req.subtitles.as_deref(),
+            now_ms,
+            on_progress,
+        )
+    }
+
+    pub fn automontage_cancel(&self) {
+        self.automontage_cancel.store(true, Ordering::Release);
+    }
+
+    // -----------------------------------------------------------------------
     // Text, Subtitles (.srt) & On-Demand AI Model Manager
     // -----------------------------------------------------------------------
 
@@ -1668,6 +1758,14 @@ impl EditorSession {
 
 trait RationalFpsExt {
     fn validate_or_err(&self) -> FfiResult<()>;
+}
+
+#[derive(Clone)]
+struct CachedAutoMontageRequest {
+    config: AutoMontageConfig,
+    sources: Vec<SourceMediaInput>,
+    music: Option<MusicTrackInput>,
+    subtitles: Option<Vec<SubtitleSegmentInput>>,
 }
 
 impl RationalFpsExt for RationalFps {

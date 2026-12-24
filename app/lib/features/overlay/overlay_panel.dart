@@ -21,12 +21,15 @@ class OverlayPanel extends ConsumerStatefulWidget {
 class _OverlayPanelState extends ConsumerState<OverlayPanel> {
   int _tab = 0;
   StateController<bool>? _maskEditController;
+  KadrEngineBridge? _bridge;
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addPostFrameCallback((_) {
       if (mounted) {
+        _bridge = ref.read(engineBridgeProvider);
+        _bridge?.beginEditSession();
         _maskEditController = ref.read(maskEditActiveProvider.notifier);
         _maskEditController?.state = (_tab == 0);
       }
@@ -35,6 +38,7 @@ class _OverlayPanelState extends ConsumerState<OverlayPanel> {
 
   @override
   void dispose() {
+    _bridge?.commitEditSession();
     // Immediately unlock clip Transform when closing the Overlay panel.
     final controller = _maskEditController;
     if (controller != null) {
@@ -104,8 +108,24 @@ class _OverlayPanelState extends ConsumerState<OverlayPanel> {
                   ),
                 ),
                 IconButton(
+                  tooltip: strings.cancel,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.close_rounded, color: KadrColors.textSecondary, size: 20),
+                  onPressed: () {
+                    bridge.cancelEditSession();
+                    ref.read(maskEditActiveProvider.notifier).state = false;
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
+                ),
+                const SizedBox(width: 4),
+                IconButton(
+                  tooltip: strings.confirm,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
                   icon: const Icon(Icons.check_rounded, color: KadrColors.accentYellow, size: 22),
                   onPressed: () {
+                    bridge.commitEditSession();
                     ref.read(maskEditActiveProvider.notifier).state = false;
                     ref.read(activePanelProvider.notifier).state = EditorPanel.none;
                   },

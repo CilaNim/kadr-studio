@@ -195,16 +195,23 @@ impl SpeedConfig {
     }
 
     /// Evaluates instantaneous speed `v(u)` at normalized position `u` in `[0.0, 1.0]`.
+    /// Guarded against `NaN`, non-finite values, and zero/negative speeds.
     pub fn speed_at(&self, u: f64) -> f64 {
-        let u = u.clamp(0.0, 1.0);
+        let u = if u.is_finite() {
+            u.clamp(0.0, 1.0)
+        } else if u.is_sign_positive() && u.is_infinite() {
+            1.0
+        } else {
+            0.0
+        };
         match self {
-            Self::Regular { rate, .. } => rate.clamp(MIN_SPEED, MAX_SPEED),
+            Self::Regular { rate, .. } => sanitize_speed(*rate),
             Self::Curve { points, .. } => {
                 if points.is_empty() {
                     return 1.0;
                 }
                 if points.len() == 1 {
-                    return points[0].speed.clamp(MIN_SPEED, MAX_SPEED);
+                    return sanitize_speed(points[0].speed);
                 }
                 let tangents = compute_fritsch_carlson_tangents(points);
                 eval_curve_with_tangents(points, &tangents, u)
@@ -216,31 +223,46 @@ impl SpeedConfig {
     /// quadrature per curve segment.
     ///
     /// Multiply by `source_duration_us` to get output time offset in microseconds.
+    /// Guarded against `NaN`, non-finite values, and zero/negative speeds.
     pub fn integrate_inverse_speed(&self, u_end: f64) -> f64 {
-        let u_end = u_end.clamp(0.0, 1.0);
-        if u_end <= 0.0 {
+        if u_end.is_nan() || u_end <= 0.0 {
             return 0.0;
         }
+        let u_end = u_end.clamp(0.0, 1.0);
         match self {
-            Self::Regular { rate, .. } => u_end / rate.clamp(MIN_SPEED, MAX_SPEED),
+            Self::Regular { rate, .. } => u_end / sanitize_speed(*rate),
             Self::Curve { points, .. } => {
                 if points.len() < 2 {
-                    let rate = points.first().map_or(1.0, |p| p.speed);
-                    return u_end / rate.clamp(MIN_SPEED, MAX_SPEED);
+                    let rate = points.first().map_or(1.0, |p| sanitize_speed(p.speed));
+                    return u_end / rate;
                 }
                 let tangents = compute_fritsch_carlson_tangents(points);
-                integrate_with_tangents(points, &tangents, u_end)
+                let result = integrate_with_tangents(points, &tangents, u_end);
+                if result.is_finite() && result >= 0.0 {
+                    result
+                } else {
+                    u_end
+                }
             }
         }
     }
 
     /// Exact output duration in microseconds for a given source span.
+    /// Always returns a non-negative finite duration (falling back to `source_duration_us` if
+    /// curve parameters are corrupted/non-finite).
     pub fn output_duration_us(&self, source_duration_us: TimeUs) -> TimeUs {
         if source_duration_us.0 <= 0 {
             return TimeUs::ZERO;
         }
         let factor = self.integrate_inverse_speed(1.0);
-        TimeUs((source_duration_us.0 as f64 * factor).round().max(1.0) as i64)
+        if !factor.is_finite() || factor <= 0.0 {
+            return source_duration_us;
+        }
+        let raw = source_duration_us.0 as f64 * factor;
+        if !raw.is_finite() || raw <= 0.0 {
+            return source_duration_us;
+        }
+        TimeUs(raw.round().clamp(1.0, (i64::MAX / 2) as f64) as i64)
     }
 
     /// Forward mapping: `source_offset_us -> output_offset_us`.
@@ -253,7 +275,11 @@ impl SpeedConfig {
         }
         let u = source_offset_us.0 as f64 / source_duration_us.0 as f64;
         let integral = self.integrate_inverse_speed(u);
-        TimeUs((source_duration_us.0 as f64 * integral).round() as i64)
+        let raw = source_duration_us.0 as f64 * integral;
+        if !raw.is_finite() || raw <= 0.0 {
+            return TimeUs::ZERO;
+        }
+        TimeUs(raw.round().clamp(0.0, (i64::MAX / 2) as f64) as i64)
     }
 
     /// Inverse mapping: `output_offset_us -> source_offset_us`.
@@ -269,13 +295,19 @@ impl SpeedConfig {
 
         match self {
             Self::Regular { rate, .. } => {
-                let src = output_offset_us.0 as f64 * rate.clamp(MIN_SPEED, MAX_SPEED);
+                let src = output_offset_us.0 as f64 * sanitize_speed(*rate);
+                if !src.is_finite() {
+                    return source_duration_us;
+                }
                 TimeUs((src.round() as i64).clamp(0, source_duration_us.0))
             }
             Self::Curve { points, .. } => {
                 if points.len() < 2 {
-                    let rate = points.first().map_or(1.0, |p| p.speed);
-                    let src = output_offset_us.0 as f64 * rate.clamp(MIN_SPEED, MAX_SPEED);
+                    let rate = points.first().map_or(1.0, |p| sanitize_speed(p.speed));
+                    let src = output_offset_us.0 as f64 * rate;
+                    if !src.is_finite() {
+                        return source_duration_us;
+                    }
                     return TimeUs((src.round() as i64).clamp(0, source_duration_us.0));
                 }
                 let target_integral = output_offset_us.0 as f64 / source_duration_us.0 as f64;
@@ -450,6 +482,15 @@ fn ensure_curve_limits(
         .collect()
 }
 
+#[inline]
+fn sanitize_speed(speed: f64) -> f64 {
+    if !speed.is_finite() || speed <= 0.0 {
+        1.0
+    } else {
+        speed.clamp(MIN_SPEED, MAX_SPEED)
+    }
+}
+
 /// Computes Fritsch-Carlson monotone-preserving cubic Hermite tangents.
 /// Guarantees zero overshoot beyond adjacent control-point values, keeping `v(u)` smooth and bounded.
 fn compute_fritsch_carlson_tangents(points: &[SpeedControlPoint]) -> Vec<f64> {
@@ -461,8 +502,21 @@ fn compute_fritsch_carlson_tangents(points: &[SpeedControlPoint]) -> Vec<f64> {
     let mut h = vec![0.0_f64; n - 1];
     let mut delta = vec![0.0_f64; n - 1];
     for i in 0..n - 1 {
-        h[i] = (points[i + 1].u - points[i].u).max(1e-9);
-        delta[i] = (points[i + 1].speed - points[i].speed) / h[i];
+        let u0 = if points[i].u.is_finite() {
+            points[i].u
+        } else {
+            0.0
+        };
+        let u1 = if points[i + 1].u.is_finite() {
+            points[i + 1].u
+        } else {
+            1.0
+        };
+        let s0 = sanitize_speed(points[i].speed);
+        let s1 = sanitize_speed(points[i + 1].speed);
+        h[i] = (u1 - u0).max(1e-9);
+        let d = (s1 - s0) / h[i];
+        delta[i] = if d.is_finite() { d } else { 0.0 };
     }
 
     let mut m = vec![0.0_f64; n];
@@ -476,7 +530,8 @@ fn compute_fritsch_carlson_tangents(points: &[SpeedControlPoint]) -> Vec<f64> {
             // Weighted harmonic mean preserves local monotonicity (Fritsch-Butland).
             let w1 = 2.0 * h[i] + h[i - 1];
             let w2 = h[i] + 2.0 * h[i - 1];
-            m[i] = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+            let val = (w1 + w2) / (w1 / delta[i - 1] + w2 / delta[i]);
+            m[i] = if val.is_finite() { val } else { 0.0 };
         }
     }
 
@@ -489,10 +544,13 @@ fn compute_fritsch_carlson_tangents(points: &[SpeedControlPoint]) -> Vec<f64> {
             let alpha = m[i] / delta[i];
             let beta = m[i + 1] / delta[i];
             let s = alpha * alpha + beta * beta;
-            if s > 9.0 {
+            if s > 9.0 && s.is_finite() {
                 let tau = 3.0 / s.sqrt();
                 m[i] = tau * alpha * delta[i];
                 m[i + 1] = tau * beta * delta[i];
+            } else if !s.is_finite() {
+                m[i] = 0.0;
+                m[i + 1] = 0.0;
             }
         }
     }
@@ -503,11 +561,24 @@ fn compute_fritsch_carlson_tangents(points: &[SpeedControlPoint]) -> Vec<f64> {
 /// Evaluates cubic Hermite spline (equivalent to cubic Bezier with handles `p0 + h*m0/3`, `p1 - h*m1/3`).
 fn eval_curve_with_tangents(points: &[SpeedControlPoint], tangents: &[f64], u: f64) -> f64 {
     let n = points.len();
-    if u <= points[0].u {
-        return points[0].speed.clamp(MIN_SPEED, MAX_SPEED);
+    if n == 0 || !u.is_finite() {
+        return 1.0;
     }
-    if u >= points[n - 1].u {
-        return points[n - 1].speed.clamp(MIN_SPEED, MAX_SPEED);
+    let u0 = if points[0].u.is_finite() {
+        points[0].u
+    } else {
+        0.0
+    };
+    let u_last = if points[n - 1].u.is_finite() {
+        points[n - 1].u
+    } else {
+        1.0
+    };
+    if u <= u0 {
+        return sanitize_speed(points[0].speed);
+    }
+    if u >= u_last {
+        return sanitize_speed(points[n - 1].speed);
     }
 
     // Find segment containing u.
@@ -521,8 +592,14 @@ fn eval_curve_with_tangents(points: &[SpeedControlPoint], tangents: &[f64], u: f
 
     let p0 = points[seg];
     let p1 = points[seg + 1];
+    let s0 = sanitize_speed(p0.speed);
+    let s1 = sanitize_speed(p1.speed);
     let h = (p1.u - p0.u).max(1e-9);
-    let t = ((u - p0.u) / h).clamp(0.0, 1.0);
+    let t = if h.is_finite() {
+        ((u - p0.u) / h).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
     let t2 = t * t;
     let t3 = t2 * t;
 
@@ -531,8 +608,19 @@ fn eval_curve_with_tangents(points: &[SpeedControlPoint], tangents: &[f64], u: f
     let h01 = -2.0 * t3 + 3.0 * t2;
     let h11 = t3 - t2;
 
-    let val = h00 * p0.speed + h10 * h * tangents[seg] + h01 * p1.speed + h11 * h * tangents[seg + 1];
-    val.clamp(MIN_SPEED, MAX_SPEED)
+    let m0 = if tangents[seg].is_finite() {
+        tangents[seg]
+    } else {
+        0.0
+    };
+    let m1 = if tangents[seg + 1].is_finite() {
+        tangents[seg + 1]
+    } else {
+        0.0
+    };
+
+    let val = h00 * s0 + h10 * h * m0 + h01 * s1 + h11 * h * m1;
+    sanitize_speed(val)
 }
 
 /// Exact 16-point Gauss-Legendre quadrature of `∫_0^{u_end} 1 / v(u) du` piecewise across segments.
@@ -540,10 +628,17 @@ fn integrate_with_tangents(points: &[SpeedControlPoint], tangents: &[f64], u_end
     let mut sum = 0.0_f64;
     for i in 0..points.len() - 1 {
         let a = points[i].u;
-        if a >= u_end {
-            break;
+        if !a.is_finite() || a >= u_end {
+            if a >= u_end {
+                break;
+            }
+            continue;
         }
-        let b = points[i + 1].u.min(u_end);
+        let b_raw = points[i + 1].u;
+        if !b_raw.is_finite() {
+            continue;
+        }
+        let b = b_raw.min(u_end);
         if b <= a {
             continue;
         }
@@ -553,10 +648,17 @@ fn integrate_with_tangents(points: &[SpeedControlPoint], tangents: &[f64], u_end
         let mut seg_sum = 0.0_f64;
         for (&node, &weight) in GL16_NODES.iter().zip(GL16_WEIGHTS.iter()) {
             let u = mid + half * node;
-            let v = eval_curve_with_tangents(points, tangents, u);
+            let v = sanitize_speed(eval_curve_with_tangents(points, tangents, u));
             seg_sum += weight / v;
         }
-        sum += half * seg_sum;
+        let contrib = half * seg_sum;
+        if contrib.is_finite() && contrib > 0.0 {
+            sum += contrib;
+        }
     }
-    sum
+    if sum.is_finite() && sum >= 0.0 {
+        sum
+    } else {
+        u_end.clamp(0.0, 1.0)
+    }
 }

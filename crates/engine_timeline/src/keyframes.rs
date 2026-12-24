@@ -171,28 +171,89 @@ impl<T: Interpolate> KeyframeTrack<T> {
             .is_some()
     }
 
+    /// Sorts keyframes by `time_us`, clamps negative timestamps to `0`, and deduplicates
+    /// identical timestamps (keeping the last frame's value/easing for each timestamp).
+    pub fn normalize(&mut self) {
+        for frame in &mut self.frames {
+            frame.time_us = frame.time_us.max_zero();
+        }
+        self.frames.sort_by_key(|k| k.time_us);
+        let mut deduped: Vec<Keyframe<T>> = Vec::with_capacity(self.frames.len());
+        for frame in self.frames.drain(..) {
+            if let Some(last) = deduped.last_mut() {
+                if last.time_us == frame.time_us {
+                    *last = frame;
+                    continue;
+                }
+            }
+            deduped.push(frame);
+        }
+        self.frames = deduped;
+    }
+
     /// Evaluates the interpolated property value at clip-local `local_us`.
     /// Returns `None` if this track has no keyframes.
+    ///
+    /// Hardened against unsorted frames, duplicate timestamps, zero-span intervals,
+    /// and non-finite interpolation factors (never panics or returns `NaN`).
     pub fn evaluate(&self, local_us: TimeUs) -> Option<T> {
         let first = self.frames.first()?;
-        if self.frames.len() == 1 || local_us <= first.time_us {
+        if self.frames.len() == 1 {
             return Some(first.value.clone());
         }
-        let last = self.frames.last()?;
-        if local_us >= last.time_us {
-            return Some(last.value.clone());
-        }
 
-        match self.frames.binary_search_by_key(&local_us, |k| k.time_us) {
-            Ok(idx) => Some(self.frames[idx].value.clone()),
-            Err(idx) => {
-                let a = &self.frames[idx - 1];
-                let b = &self.frames[idx];
-                let span = (b.time_us.0 - a.time_us.0).max(1) as f64;
-                let linear_t = ((local_us.0 - a.time_us.0) as f64 / span).clamp(0.0, 1.0);
-                // The outgoing easing of keyframe `a` controls the transition to `b`.
-                let eased_t = a.easing.apply(linear_t);
-                Some(a.value.lerp(&b.value, eased_t))
+        let strictly_sorted = self.frames.windows(2).all(|w| w[0].time_us < w[1].time_us);
+        if strictly_sorted {
+            if local_us <= first.time_us {
+                return Some(first.value.clone());
+            }
+            let last = self.frames.last()?;
+            if local_us >= last.time_us {
+                return Some(last.value.clone());
+            }
+
+            match self.frames.binary_search_by_key(&local_us, |k| k.time_us) {
+                Ok(idx) => Some(self.frames[idx].value.clone()),
+                Err(idx) => {
+                    let a = &self.frames[idx - 1];
+                    let b = &self.frames[idx];
+                    Some(interpolate_pair(a, b, local_us))
+                }
+            }
+        } else {
+            // Unsorted or duplicate timestamps: locate tightest bracket without panicking.
+            let mut min_frame = first;
+            let mut max_frame = first;
+            let mut best_before: Option<&Keyframe<T>> = None;
+            let mut best_after: Option<&Keyframe<T>> = None;
+            let mut exact: Option<&Keyframe<T>> = None;
+
+            for k in &self.frames {
+                if k.time_us <= min_frame.time_us {
+                    min_frame = k;
+                }
+                if k.time_us >= max_frame.time_us {
+                    max_frame = k;
+                }
+                if k.time_us == local_us {
+                    // Last duplicate wins to match `set()` / `normalize()` semantics.
+                    exact = Some(k);
+                } else if k.time_us < local_us {
+                    if best_before.is_none_or(|b| k.time_us >= b.time_us) {
+                        best_before = Some(k);
+                    }
+                } else if best_after.is_none_or(|a| k.time_us <= a.time_us) {
+                    best_after = Some(k);
+                }
+            }
+
+            if let Some(hit) = exact {
+                return Some(hit.value.clone());
+            }
+            match (best_before, best_after) {
+                (Some(a), Some(b)) => Some(interpolate_pair(a, b, local_us)),
+                (None, _) => Some(min_frame.value.clone()),
+                (_, None) => Some(max_frame.value.clone()),
             }
         }
     }
@@ -267,6 +328,28 @@ impl<T: Interpolate> KeyframeTrack<T> {
         }
         best.map(|(idx, _)| idx)
     }
+}
+
+#[inline]
+fn interpolate_pair<T: Interpolate>(a: &Keyframe<T>, b: &Keyframe<T>, local_us: TimeUs) -> T {
+    let span = b.time_us.0.saturating_sub(a.time_us.0);
+    if span <= 0 {
+        return b.value.clone();
+    }
+    let delta = local_us.0.saturating_sub(a.time_us.0);
+    let raw_t = delta as f64 / span as f64;
+    let linear_t = if raw_t.is_finite() {
+        raw_t.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let eased = a.easing.apply(linear_t);
+    let eased_t = if eased.is_finite() {
+        eased.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    a.value.lerp(&b.value, eased_t)
 }
 
 /// Complete animatable keyframe set for a clip.

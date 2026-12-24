@@ -5,6 +5,7 @@ import '../../core/bridge.dart';
 import '../../core/models.dart';
 import '../../core/theme.dart';
 import '../audio/audio_panel.dart';
+import '../automontage/automontage_sheet.dart';
 import '../color/color_panel.dart';
 import '../export/export_sheet.dart';
 import '../overlay/overlay_panel.dart';
@@ -50,99 +51,113 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
   }
 
   Future<void> _showAspectPicker() async {
-    final snap = ref.read(currentSnapshotProvider);
     final strings = ref.read(stringsProvider);
     final bridge = ref.read(engineBridgeProvider);
 
     await showModalBottomSheet<void>(
       context: context,
       builder: (ctx) {
-        return SafeArea(
-          child: Padding(
-            padding: const EdgeInsets.all(16),
-            child: Column(
-              mainAxisSize: MainAxisSize.min,
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Text(strings.ratio, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
-                const SizedBox(height: 12),
-                Wrap(
-                  spacing: 8,
-                  runSpacing: 8,
-                  children: KadrAspectRatio.values.map((r) {
-                    final active = r == snap.aspectRatio;
-                    return ChoiceChip(
-                      label: Text(r.label),
-                      selected: active,
-                      selectedColor: KadrColors.accentYellow,
-                      labelStyle: TextStyle(color: active ? KadrColors.canvas : KadrColors.textPrimary),
-                      onSelected: (_) async {
-                        if (r == KadrAspectRatio.custom) {
-                          Navigator.of(ctx).pop();
-                          await _showCustomSizeDialog();
-                        } else {
-                          await bridge.setAspectRatio(r);
-                          if (ctx.mounted) Navigator.of(ctx).pop();
-                        }
-                      },
-                    );
-                  }).toList(),
-                ),
-                const SizedBox(height: 14),
-                Text(strings.background, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 8),
-                Row(
+        return Consumer(
+          builder: (ctx, sheetRef, _) {
+            final snap = sheetRef.watch(currentSnapshotProvider);
+            return SafeArea(
+              child: Padding(
+                padding: const EdgeInsets.all(16),
+                child: Column(
+                  mainAxisSize: MainAxisSize.min,
+                  crossAxisAlignment: CrossAxisAlignment.start,
                   children: [
-                    ChoiceChip(
-                      label: Text(strings.bgColor),
-                      selected: snap.canvasBackground.kind == CanvasBgKind.color,
-                      onSelected: (_) => bridge.setCanvasBackground(
-                        const CanvasBackground(kind: CanvasBgKind.color, primaryColor: 0xFF000000),
-                      ),
-                    ),
-                    const SizedBox(width: 8),
-                    ChoiceChip(
-                      label: Text(strings.bgGradient),
-                      selected: snap.canvasBackground.kind == CanvasBgKind.gradient,
-                      onSelected: (_) => bridge.setCanvasBackground(
-                        const CanvasBackground(
-                          kind: CanvasBgKind.gradient,
-                          primaryColor: 0xFF1F2A44,
-                          secondaryColor: 0xFF0D0D0E,
+                    Row(
+                      children: [
+                        Text(strings.ratio, style: const TextStyle(fontSize: 16, fontWeight: FontWeight.w700)),
+                        const Spacer(),
+                        IconButton(
+                          padding: EdgeInsets.zero,
+                          constraints: const BoxConstraints(),
+                          icon: const Icon(Icons.check_rounded, color: KadrColors.accentYellow),
+                          onPressed: () => Navigator.of(ctx).pop(),
                         ),
-                      ),
+                      ],
                     ),
-                    const SizedBox(width: 8),
-                    ChoiceChip(
-                      label: Text(strings.bgBlur),
-                      selected: snap.canvasBackground.kind == CanvasBgKind.blurSource,
-                      onSelected: (_) => bridge.setCanvasBackground(
-                        const CanvasBackground(kind: CanvasBgKind.blurSource, primaryColor: 0xFF202026),
-                      ),
+                    const SizedBox(height: 12),
+                    Wrap(
+                      spacing: 8,
+                      runSpacing: 8,
+                      children: KadrAspectRatio.values.map((r) {
+                        final active = r == snap.aspectRatio;
+                        return ChoiceChip(
+                          label: Text(r.label),
+                          selected: active,
+                          selectedColor: KadrColors.accentYellow,
+                          labelStyle: TextStyle(color: active ? KadrColors.canvas : KadrColors.textPrimary),
+                          onSelected: (_) async {
+                            if (r == KadrAspectRatio.custom) {
+                              Navigator.of(ctx).pop();
+                              await _showCustomSizeDialog();
+                            } else {
+                              await bridge.setAspectRatio(r);
+                            }
+                          },
+                        );
+                      }).toList(),
+                    ),
+                    const SizedBox(height: 14),
+                    Text(strings.background, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: [
+                        ChoiceChip(
+                          label: Text(strings.bgColor),
+                          selected: snap.canvasBackground.kind == CanvasBgKind.color,
+                          onSelected: (_) => bridge.setCanvasBackground(
+                            const CanvasBackground(kind: CanvasBgKind.color, primaryColor: 0xFF000000),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ChoiceChip(
+                          label: Text(strings.bgGradient),
+                          selected: snap.canvasBackground.kind == CanvasBgKind.gradient,
+                          onSelected: (_) => bridge.setCanvasBackground(
+                            const CanvasBackground(
+                              kind: CanvasBgKind.gradient,
+                              primaryColor: 0xFF1F2A44,
+                              secondaryColor: 0xFF0D0D0E,
+                            ),
+                          ),
+                        ),
+                        const SizedBox(width: 8),
+                        ChoiceChip(
+                          label: Text(strings.bgBlur),
+                          selected: snap.canvasBackground.kind == CanvasBgKind.blurSource,
+                          onSelected: (_) => bridge.setCanvasBackground(
+                            const CanvasBackground(kind: CanvasBgKind.blurSource, primaryColor: 0xFF202026),
+                          ),
+                        ),
+                      ],
+                    ),
+                    const SizedBox(height: 14),
+                    Text(strings.fpsLabel, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
+                    const SizedBox(height: 8),
+                    Row(
+                      children: _fpsChoices.map((fps) {
+                        final active = fps == snap.fps;
+                        return Padding(
+                          padding: const EdgeInsets.only(right: 6),
+                          child: ChoiceChip(
+                            label: Text('$fps'),
+                            selected: active,
+                            selectedColor: KadrColors.accentCyan,
+                            labelStyle: TextStyle(color: active ? KadrColors.canvas : KadrColors.textPrimary),
+                            onSelected: (_) => bridge.setFps(fps),
+                          ),
+                        );
+                      }).toList(),
                     ),
                   ],
                 ),
-                const SizedBox(height: 14),
-                Text(strings.fpsLabel, style: const TextStyle(fontSize: 13, fontWeight: FontWeight.w600)),
-                const SizedBox(height: 8),
-                Row(
-                  children: _fpsChoices.map((fps) {
-                    final active = fps == snap.fps;
-                    return Padding(
-                      padding: const EdgeInsets.only(right: 6),
-                      child: ChoiceChip(
-                        label: Text('$fps'),
-                        selected: active,
-                        selectedColor: KadrColors.accentCyan,
-                        labelStyle: TextStyle(color: active ? KadrColors.canvas : KadrColors.textPrimary),
-                        onSelected: (_) => bridge.setFps(fps),
-                      ),
-                    );
-                  }).toList(),
-                ),
-              ],
-            ),
-          ),
+              ),
+            );
+          },
         );
       },
     );
@@ -192,6 +207,14 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
             customHeight: h.clamp(120, 7680).toInt(),
           );
     }
+  }
+
+  void _openAutoMontageSheet() {
+    showModalBottomSheet<void>(
+      context: context,
+      isScrollControlled: true,
+      builder: (_) => const AutoMontageSheet(),
+    );
   }
 
   void _openExportSheet() {
@@ -260,6 +283,11 @@ class _EditorScreenState extends ConsumerState<EditorScreen> with WidgetsBinding
                     ),
                   ),
                   const Spacer(),
+                  IconButton(
+                    tooltip: strings.autoMontage,
+                    icon: const Icon(Icons.auto_awesome_rounded, size: 20, color: KadrColors.accentYellow),
+                    onPressed: _openAutoMontageSheet,
+                  ),
                   IconButton(
                     tooltip: strings.undo,
                     icon: Icon(

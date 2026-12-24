@@ -27,6 +27,7 @@ pub enum MlModelKind {
     WhisperSmall,
     RvmMobileNetV3,
     SelfieSegmentation,
+    AutoMontageScorer,
 }
 
 /// Metadata entry describing an on-demand downloadable ML model.
@@ -157,6 +158,23 @@ pub fn default_model_registry() -> Vec<MlModelSpec> {
                     .to_string(),
             description_en:
                 "Ultra-light portrait segmentation model (~4 MB) for low-end devices."
+                    .to_string(),
+            min_ram_mb: 256,
+        },
+        MlModelSpec {
+            id: "automontage-scorer-int8".to_string(),
+            name: "AutoMontage Scorer (INT8)".to_string(),
+            kind: MlModelKind::AutoMontageScorer,
+            filename: "automontage_scorer_int8.onnx".to_string(),
+            url: "https://github.com/CilaNim/kadr-studio/releases/latest/download/automontage_scorer_int8.onnx"
+                .to_string(),
+            sha256: String::new(),
+            expected_bytes: 8_388_608,
+            description_ru:
+                "Компактная INT8-модель оценки удачных фрагментов для ИИ-автомонтажа (~8 МБ)."
+                    .to_string(),
+            description_en:
+                "Compact INT8 segment-scoring model for on-device AI auto-montage (~8 MB)."
                     .to_string(),
             min_ram_mb: 256,
         },
@@ -835,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn default_registry_lists_all_five_models() {
+    fn default_registry_lists_all_six_models() {
         let reg = default_model_registry();
         let ids: Vec<&str> = reg.iter().map(|s| s.id.as_str()).collect();
         assert_eq!(
@@ -846,6 +864,7 @@ mod tests {
                 "whisper-small",
                 "rvm-mobilenetv3",
                 "selfie-segmentation",
+                "automontage-scorer-int8",
             ]
         );
         for spec in reg {
@@ -854,6 +873,64 @@ mod tests {
             assert!(!spec.description_en.is_empty());
             assert!(spec.min_ram_mb > 0);
         }
+    }
+
+    #[test]
+    fn automontage_scorer_registry_import_verify_and_delete() {
+        let dir = temp_dir("automontage_scorer");
+        let src_dir = temp_dir("automontage_scorer_src");
+        let payload = b"synthetic-automontage-scorer-int8-onnx".to_vec();
+        let expected_sha = compute_sha256_bytes(&payload);
+        let src_file = src_dir.join("automontage_scorer_int8.onnx");
+        fs::write(&src_file, &payload).expect("write src");
+
+        let mgr = ModelManager::new(&dir).expect("mgr");
+        let mut spec = mgr
+            .get_spec("automontage-scorer-int8")
+            .expect("automontage scorer in default registry");
+        assert_eq!(spec.kind, MlModelKind::AutoMontageScorer);
+        assert_eq!(spec.filename, "automontage_scorer_int8.onnx");
+        assert_eq!(spec.expected_bytes, 8_388_608);
+        assert_eq!(spec.min_ram_mb, 256);
+        assert_eq!(
+            spec.url,
+            "https://github.com/CilaNim/kadr-studio/releases/latest/download/automontage_scorer_int8.onnx"
+        );
+
+        // Configure exact SHA-256 and confirm mismatch rejection first.
+        spec.sha256 = "a".repeat(64);
+        mgr.register_spec(spec.clone()).expect("register bad sha");
+        let err = mgr
+            .import_local_model(&src_file, "automontage-scorer-int8")
+            .unwrap_err();
+        assert!(matches!(err, MlError::ChecksumMismatch { .. }));
+        assert!(!mgr.is_installed("automontage-scorer-int8").expect("check"));
+
+        // Register valid SHA-256, import, verify, and delete cleanly.
+        spec.sha256 = expected_sha;
+        spec.expected_bytes = payload.len() as u64;
+        mgr.register_spec(spec).expect("register valid sha");
+
+        let installed = mgr
+            .import_local_model(&src_file, "automontage-scorer-int8")
+            .expect("import");
+        assert!(installed.is_file());
+        assert!(mgr
+            .verify_installed_model("automontage-scorer-int8")
+            .expect("verify"));
+
+        let usage = mgr.storage_usage().expect("usage");
+        assert_eq!(usage.total_bytes, payload.len() as u64);
+
+        let freed = mgr
+            .delete_model("automontage-scorer-int8")
+            .expect("delete");
+        assert_eq!(freed, payload.len() as u64);
+        assert!(!mgr.is_installed("automontage-scorer-int8").expect("gone"));
+        assert_eq!(mgr.storage_usage().expect("after").total_bytes, 0);
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&src_dir);
     }
 
     #[test]

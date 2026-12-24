@@ -18,6 +18,24 @@ class SpeedPanel extends ConsumerStatefulWidget {
 
 class _SpeedPanelState extends ConsumerState<SpeedPanel> {
   int? _draggingPointIdx;
+  KadrEngineBridge? _bridge;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (mounted) {
+        _bridge = ref.read(engineBridgeProvider);
+        _bridge?.beginEditSession();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _bridge?.commitEditSession();
+    super.dispose();
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -60,10 +78,25 @@ class _SpeedPanelState extends ConsumerState<SpeedPanel> {
                 ),
                 const SizedBox(width: 8),
                 IconButton(
+                  tooltip: strings.cancel,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.close_rounded, color: KadrColors.textSecondary, size: 20),
+                  onPressed: () {
+                    bridge.cancelEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: strings.confirm,
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
                   icon: const Icon(Icons.check_rounded, color: KadrColors.accentYellow, size: 22),
-                  onPressed: () => ref.read(activePanelProvider.notifier).state = EditorPanel.none,
+                  onPressed: () {
+                    bridge.commitEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
                 ),
               ],
             ),

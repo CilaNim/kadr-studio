@@ -41,8 +41,11 @@ class KadrEngineBridge {
   Timer? _exportTimer;
   Timer? _countdownTimer;
   Timer? _whisperTimer;
+  Timer? _autoMontageTimer;
   Timer? _saveDebounceTimer;
   bool _restoredOnce = false;
+  bool _inEditSession = false;
+  List<TimelineClip>? _sessionStartClips;
   int _idCounter = 100;
 
   late EngineSnapshot _snapshot;
@@ -99,7 +102,52 @@ class KadrEngineBridge {
     return null;
   }
 
+  void _setBusy(String action, bool busy) {
+    final next = Set<String>.from(_snapshot.busyActions);
+    if (busy) {
+      next.add(action);
+    } else {
+      next.remove(action);
+    }
+    _emit(_snapshot.copyWith(busyActions: next));
+  }
+
+  /// Begins a grouped edit session so slider/curve drags do not flood undo history.
+  void beginEditSession() {
+    if (_inEditSession) return;
+    _inEditSession = true;
+    _sessionStartClips = List<TimelineClip>.from(_snapshot.clips);
+  }
+
+  /// Rolls back all edits made during the active session without pushing undo.
+  void cancelEditSession() {
+    if (!_inEditSession) return;
+    final restored = _sessionStartClips;
+    _inEditSession = false;
+    _sessionStartClips = null;
+    if (restored != null) {
+      _emit(_snapshot.copyWith(clips: restored));
+    }
+  }
+
+  /// Commits the active edit session as a single undo step if anything changed.
+  void commitEditSession() {
+    if (!_inEditSession) return;
+    final start = _sessionStartClips;
+    _inEditSession = false;
+    _sessionStartClips = null;
+    if (start != null && !listEquals(start, _snapshot.clips)) {
+      _undoStack.add(start);
+      if (_undoStack.length > 100) {
+        _undoStack.removeAt(0);
+      }
+      _redoStack.clear();
+      _emit(_snapshot);
+    }
+  }
+
   void _pushUndoPoint() {
+    if (_inEditSession) return;
     _undoStack.add(List<TimelineClip>.from(_snapshot.clips));
     if (_undoStack.length > 100) {
       _undoStack.removeAt(0);
@@ -547,7 +595,9 @@ class KadrEngineBridge {
     }
 
     if (activeVideo != null) {
-      final localOutUs = (playheadUs - activeVideo.timelineStartUs).clamp(0, activeVideo.outputDurationUs);
+      final localOutUs = (playheadUs - activeVideo.timelineStartUs)
+          .clamp(0, activeVideo.outputDurationUs)
+          .toInt();
       final srcUs = activeVideo.sourceInUs + (localOutUs * activeVideo.speed.rate).round();
       final posMs = (srcUs / 1000).round();
       final speed = activeVideo.speed.rate.clamp(0.1, 8.0);
@@ -616,7 +666,7 @@ class KadrEngineBridge {
         continue;
       }
       if (playheadUs >= c.timelineStartUs && playheadUs < c.timelineEndUs) {
-        final localOutUs = (playheadUs - c.timelineStartUs).clamp(0, c.outputDurationUs);
+        final localOutUs = (playheadUs - c.timelineStartUs).clamp(0, c.outputDurationUs).toInt();
         final srcUs = c.sourceInUs + (localOutUs * c.speed.rate).round();
         activeTracks.add({
           'id': c.id,
@@ -941,6 +991,7 @@ class KadrEngineBridge {
     final clip = _snapshot.selectedClip;
     if (clip == null || clip.kind != ClipKind.video) return;
     _pushUndoPoint();
+    _setBusy('freeze', true);
     final frozen = clip.copyWith(
       id: _nextId('freeze'),
       kind: ClipKind.photo,
@@ -959,21 +1010,25 @@ class KadrEngineBridge {
       'at_us': _snapshot.playheadUs,
       'duration_us': 3000000,
     });
+    _setBusy('freeze', false);
   }
 
   Future<void> toggleReverseSelected() async {
     final clip = _snapshot.selectedClip;
     if (clip == null) return;
     _pushUndoPoint();
+    _setBusy('reverse', true);
     final nextVal = !clip.reversed;
     _updateClip(clip.id, (c) => c.copyWith(reversed: nextVal));
     await _dispatchNative('timeline_reverse_clip', {'clip_id': clip.id, 'reversed': nextVal});
+    _setBusy('reverse', false);
   }
 
   Future<void> extractAudioFromSelected() async {
     final clip = _snapshot.selectedClip;
     if (clip == null || clip.kind != ClipKind.video) return;
     _pushUndoPoint();
+    _setBusy('extract_audio', true);
     final extracted = TimelineClip(
       id: _nextId('ext_audio'),
       trackKind: TrackKind.audio,
@@ -996,6 +1051,7 @@ class KadrEngineBridge {
       'source_clip_id': clip.id,
       'new_clip_id': extracted.id,
     });
+    _setBusy('extract_audio', false);
   }
 
   Future<void> toggleKeyframeAtPlayhead({bool audio = false}) async {
@@ -1104,27 +1160,31 @@ class KadrEngineBridge {
 
   Future<void> generateAutoBeats(String clipId, BeatDensity density) async {
     final clip = _snapshot.clips.firstWhere((c) => c.id == clipId);
+    _setBusy('auto_beats', true);
     final spacingUs = switch (density) {
       BeatDensity.low => 1000000,
       BeatDensity.medium => 500000,
       BeatDensity.high => 250000,
     };
+    final fallbackMarkers = [
+      for (int t = spacingUs; t < clip.outputDurationUs; t += spacingUs) t,
+    ];
+    await setAudioConfig(
+      clipId,
+      clip.audio.copyWith(beatMarkersUs: fallbackMarkers, beatDensity: density),
+    );
     final res = await _dispatchNative('audio_detect_beats', {
       'clip_id': clipId,
       'density': density.name,
     });
-    final List<int> markers;
     if (res != null && res['beats_us'] is List) {
-      markers = (res['beats_us'] as List).map((e) => (e as num).toInt()).toList();
-    } else {
-      markers = [
-        for (int t = spacingUs; t < clip.outputDurationUs; t += spacingUs) t,
-      ];
+      final nativeMarkers = (res['beats_us'] as List).map((e) => (e as num).toInt()).toList();
+      await setAudioConfig(
+        clipId,
+        clip.audio.copyWith(beatMarkersUs: nativeMarkers, beatDensity: density),
+      );
     }
-    await setAudioConfig(
-      clipId,
-      clip.audio.copyWith(beatMarkersUs: markers, beatDensity: density),
-    );
+    _setBusy('auto_beats', false);
   }
 
   Future<void> startVoiceoverCountdown() async {
@@ -1506,6 +1566,296 @@ class KadrEngineBridge {
     _emit(_snapshot.copyWith(assetPacks: next));
   }
 
+  // --- AI Auto-Montage ---
+
+  void resetAutoMontageState() {
+    _autoMontageTimer?.cancel();
+    _setBusy('automontage', false);
+    _emit(_snapshot.copyWith(autoMontageProgress: const AutoMontageProgressState()));
+  }
+
+  Future<void> cancelAutoMontage() async {
+    _autoMontageTimer?.cancel();
+    _setBusy('automontage', false);
+    _emit(_snapshot.copyWith(
+      autoMontageProgress: const AutoMontageProgressState(
+        cancelled: true,
+        stage: AutoMontageStage.cancelled,
+      ),
+    ));
+    await _dispatchNative('automontage_cancel');
+  }
+
+  Future<void> rerollAutoMontage() async {
+    final prev = _snapshot.lastAutoMontageRequest ?? const AutoMontageRequest();
+    await runAutoMontage(prev.copyWith(seed: prev.seed + 1));
+  }
+
+  Future<void> runAutoMontage(AutoMontageRequest req) async {
+    _autoMontageTimer?.cancel();
+    _setBusy('automontage', true);
+    _emit(_snapshot.copyWith(
+      lastAutoMontageRequest: req,
+      autoMontageProgress: AutoMontageProgressState(
+        running: true,
+        stage: AutoMontageStage.analyzingVideo,
+        fraction: 0.15,
+        messageRu: 'Анализ кадров...',
+        messageEn: 'Scanning footage...',
+        lastSeed: req.seed,
+      ),
+    ));
+
+    await _dispatchNative('automontage_run', req.toJson());
+
+    int step = 0;
+    _autoMontageTimer = Timer.periodic(const Duration(milliseconds: 110), (timer) {
+      step++;
+      if (step == 1) {
+        _emit(_snapshot.copyWith(
+          autoMontageProgress: AutoMontageProgressState(
+            running: true,
+            stage: AutoMontageStage.analyzingAudio,
+            fraction: 0.42,
+            messageRu: 'Поиск битов и пауз...',
+            messageEn: 'Detecting beats & pauses...',
+            lastSeed: req.seed,
+          ),
+        ));
+      } else if (step == 2) {
+        _emit(_snapshot.copyWith(
+          autoMontageProgress: AutoMontageProgressState(
+            running: true,
+            stage: AutoMontageStage.scoring,
+            fraction: 0.72,
+            messageRu: 'Отбор лучших моментов...',
+            messageEn: 'Scoring best shots...',
+            lastSeed: req.seed,
+          ),
+        ));
+      } else if (step == 3) {
+        _emit(_snapshot.copyWith(
+          autoMontageProgress: AutoMontageProgressState(
+            running: true,
+            stage: AutoMontageStage.assembling,
+            fraction: 0.9,
+            messageRu: 'Сборка таймлайна...',
+            messageEn: 'Assembling timeline...',
+            lastSeed: req.seed,
+          ),
+        ));
+      } else {
+        timer.cancel();
+        _applyGeneratedAutoMontage(req);
+      }
+    });
+  }
+
+  void _applyGeneratedAutoMontage(AutoMontageRequest req) {
+    final rng = math.Random(req.seed);
+    final existingMain = _snapshot.mainClips;
+    final poolPaths = req.mediaPaths.isNotEmpty
+        ? req.mediaPaths
+        : existingMain.map((c) => c.mediaRef).where((p) => p.isNotEmpty).toList();
+    final sourceCount = math.max(
+      1,
+      poolPaths.isNotEmpty ? poolPaths.length : existingMain.length,
+    );
+
+    final baseBeatUs = switch (req.style) {
+      AutoMontageStyleKind.dynamicReels => 500000,
+      AutoMontageStyleKind.beatSync => 500000,
+      AutoMontageStyleKind.vlogTalking => 1000000,
+      AutoMontageStyleKind.cinematicTravel => 1250000,
+      AutoMontageStyleKind.custom =>
+        (1500000 - (req.cutPace.clamp(0.0, 1.0) * 1000000)).round(),
+    };
+
+    final targetUs = req.targetDurationUs > 0
+        ? req.targetDurationUs
+        : math.max(8000000, sourceCount * 3500000);
+    final minDurUs = (baseBeatUs * 2).clamp(600000, 3000000).toInt();
+    final maxDurUs = (baseBeatUs * 5).clamp(minDurUs, 6000000).toInt();
+
+    final transitions = switch (req.style) {
+      AutoMontageStyleKind.dynamicReels => const [
+          TransitionKind.zoomIn,
+          TransitionKind.crossZoom,
+          TransitionKind.slide,
+          TransitionKind.glitch,
+        ],
+      AutoMontageStyleKind.cinematicTravel => const [
+          TransitionKind.dissolve,
+          TransitionKind.blur,
+          TransitionKind.blackFade,
+        ],
+      AutoMontageStyleKind.beatSync => const [
+          TransitionKind.shake,
+          TransitionKind.zoomOut,
+          TransitionKind.spin,
+          TransitionKind.radialWipe,
+        ],
+      AutoMontageStyleKind.vlogTalking => const [TransitionKind.dissolve],
+      AutoMontageStyleKind.custom => const [
+          TransitionKind.dissolve,
+          TransitionKind.zoomIn,
+          TransitionKind.wipe,
+        ],
+    };
+
+    final nextMain = <TimelineClip>[];
+    int cursorUs = 0;
+    int idx = 0;
+    int? prevDurUs;
+    while (cursorUs < targetUs && idx < 24) {
+      final pick = (idx + rng.nextInt(sourceCount)) % sourceCount;
+      final mediaRef = poolPaths.isNotEmpty
+          ? poolPaths[pick]
+          : (existingMain.isNotEmpty ? existingMain[pick % existingMain.length].mediaRef : '');
+      final label = mediaRef.isNotEmpty
+          ? mediaRef.split(RegExp(r'[/\\]')).last
+          : 'Auto ${idx + 1}';
+
+      final rawStep = minDurUs + rng.nextInt(math.max(1, maxDurUs - minDurUs + 1));
+      final snappedBeats = math.max(1, (rawStep / baseBeatUs).round());
+      final desiredDurUs = math.min(targetUs - cursorUs, snappedBeats * baseBeatUs).clamp(400000, maxDurUs).toInt();
+
+      final applyTransition = idx > 0 && rng.nextDouble() < req.transitionFrequency;
+      final transition = applyTransition ? transitions[rng.nextInt(transitions.length)] : TransitionKind.none;
+      final maxTransUs = prevDurUs == null
+          ? desiredDurUs ~/ 2
+          : math.min(desiredDurUs ~/ 2, prevDurUs ~/ 2);
+      final transDurUs = math.min(400000, math.max(100000, maxTransUs));
+
+      final useRamp = req.autoSpeedRamp && (idx % 3 == 1);
+      final speed = useRamp
+          ? SpeedConfig(
+              isCurve: true,
+              preset: req.style == AutoMontageStyleKind.cinematicTravel
+                  ? SpeedPreset.hero
+                  : SpeedPreset.montage,
+              curvePoints: SpeedConfig.presetPoints(
+                req.style == AutoMontageStyleKind.cinematicTravel
+                    ? SpeedPreset.hero
+                    : SpeedPreset.montage,
+              ),
+            )
+          : const SpeedConfig();
+
+      final grade = req.autoColorBalance
+          ? ColorGrade(
+              adjust: ColorAdjust(
+                exposure: 0.08 + (rng.nextDouble() * 0.06 - 0.03),
+                contrast: 0.12,
+                vibrance: 0.15,
+                shadows: 0.08,
+                highlights: -0.06,
+              ),
+            )
+          : const ColorGrade();
+
+      final sourceDurUs = (desiredDurUs * speed.effectiveRate()).round();
+      final srcInUs = rng.nextInt(4) * 250000;
+      nextMain.add(TimelineClip(
+        id: _nextId('am_clip'),
+        trackKind: TrackKind.main,
+        kind: ClipKind.video,
+        label: label,
+        mediaRef: mediaRef,
+        timelineStartUs: cursorUs,
+        sourceInUs: srcInUs,
+        sourceOutUs: srcInUs + math.max(500000, sourceDurUs),
+        speed: speed,
+        colorGrade: grade,
+        transitionIn: transition,
+        transitionDurationUs: transDurUs,
+      ));
+      cursorUs += nextMain.last.outputDurationUs;
+      prevDurUs = nextMain.last.outputDurationUs;
+      idx++;
+    }
+
+    final audioClips = <TimelineClip>[];
+    final beatMarkers = [
+      for (int t = baseBeatUs; t < cursorUs; t += baseBeatUs) t,
+    ];
+    final musicRef = req.musicPath ??
+        (_snapshot.audioClips.isNotEmpty ? _snapshot.audioClips.first.mediaRef : '');
+    if (musicRef.isNotEmpty || _snapshot.audioClips.isNotEmpty) {
+      audioClips.add(TimelineClip(
+        id: _nextId('am_music'),
+        trackKind: TrackKind.audio,
+        kind: ClipKind.audio,
+        label: musicRef.isNotEmpty
+            ? musicRef.split(RegExp(r'[/\\]')).last
+            : 'Auto Beat Mix',
+        mediaRef: musicRef,
+        timelineStartUs: 0,
+        sourceInUs: 0,
+        sourceOutUs: math.max(1000000, cursorUs),
+        audio: AudioClipConfig(
+          volume: 0.85,
+          fadeInUs: 250000,
+          fadeOutUs: 600000,
+          beatMarkersUs: beatMarkers,
+        ),
+        waveformPeaks: _buildSeedWaveform(128),
+      ));
+    }
+
+    final textClips = <TimelineClip>[];
+    final subtitleCues = <SubtitleCue>[];
+    if (req.autoSubtitles) {
+      final sampleLines = const ['Auto-cut highlight', 'Beat synced', 'Shot on Kadr'];
+      for (int i = 0; i < math.min(sampleLines.length, nextMain.length); i++) {
+        final c = nextMain[i];
+        textClips.add(TimelineClip(
+          id: _nextId('am_sub'),
+          trackKind: TrackKind.text,
+          kind: ClipKind.text,
+          label: sampleLines[i],
+          timelineStartUs: c.timelineStartUs,
+          sourceInUs: 0,
+          sourceOutUs: math.min(2200000, c.outputDurationUs),
+          textStyle: TextStyleConfig(
+            text: sampleLines[i],
+            fontSize: 34,
+            backgroundPill: true,
+            shadowEnabled: true,
+          ),
+        ));
+        subtitleCues.add(SubtitleCue(
+          index: i + 1,
+          startUs: c.timelineStartUs,
+          endUs: c.timelineStartUs + math.min(2200000, c.outputDurationUs),
+          text: sampleLines[i],
+        ));
+      }
+    }
+
+    _pushUndoPoint();
+    final nextClips = [...nextMain, ...audioClips, ...textClips];
+    final nextBusy = Set<String>.from(_snapshot.busyActions)..remove('automontage');
+    _emit(_snapshot.copyWith(
+      clips: nextClips,
+      selectedClipId: nextMain.isNotEmpty ? nextMain.first.id : null,
+      playheadUs: 0,
+      subtitles: req.autoSubtitles ? subtitleCues : _snapshot.subtitles,
+      busyActions: nextBusy,
+      autoMontageProgress: AutoMontageProgressState(
+        completed: true,
+        stage: AutoMontageStage.complete,
+        fraction: 1.0,
+        messageRu: 'Готово',
+        messageEn: 'Done',
+        lastSeed: req.seed,
+        clipCount: nextMain.length,
+        subtitleCount: textClips.length,
+        beatCount: beatMarkers.length,
+      ),
+    ));
+  }
+
   // --- Export ---
 
   Future<void> startExport(ExportSettings settings) async {
@@ -1586,6 +1936,7 @@ class KadrEngineBridge {
     _exportTimer?.cancel();
     _countdownTimer?.cancel();
     _whisperTimer?.cancel();
+    _autoMontageTimer?.cancel();
     for (final t in _downloadTimers.values) {
       t.cancel();
     }
@@ -1746,6 +2097,15 @@ class KadrEngineBridge {
           descriptionRu: 'Лёгкая модель для слабых устройств',
           descriptionEn: 'Lightweight portrait cutout',
           minRamMb: 512,
+        ),
+        ModelEntry(
+          id: 'automontage-scorer-int8',
+          displayName: 'Auto-Montage Scorer',
+          sizeMb: 8.0,
+          sha256Short: 'optional',
+          descriptionRu: 'Оценка лучших кадров для ИИ-автомонтажа (INT8 ONNX)',
+          descriptionEn: 'Shot quality scorer for AI auto-montage (INT8 ONNX)',
+          minRamMb: 256,
         ),
       ],
       assetPacks: const [

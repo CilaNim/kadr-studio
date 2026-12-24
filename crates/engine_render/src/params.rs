@@ -739,7 +739,7 @@ pub struct ColorGradeUniform {
     pub adjust2: [f32; 4],
     /// `(lut_intensity, lut_enabled, bypass, frame_index as f32)`.
     pub flags: [f32; 4],
-    /// `(curves_enabled, hsl_enabled, lut_size, _pad)`.
+    /// `(curves_enabled, hsl_enabled, lut_size, aspect_ratio)`.
     pub flags2: [f32; 4],
     /// HSL Hue shifts for channels 0..4 and 4..8.
     pub hsl_hue: [[f32; 4]; 2],

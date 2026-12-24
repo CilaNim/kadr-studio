@@ -18,6 +18,9 @@ pub enum FfiError {
     #[error("ml error: {0}")]
     Ml(#[from] engine_ml::MlError),
 
+    #[error("automontage error: {0}")]
+    AutoMontage(#[from] engine_automontage::AutoMontageError),
+
     #[error("invalid input: {0}")]
     InvalidInput(String),
 

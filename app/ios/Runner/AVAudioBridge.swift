@@ -120,7 +120,8 @@ final class AVAudioBridge {
       }
 
       player.volume = targetVol
-      let currentMs = Int(CMTimeGetSeconds(player.currentTime()) * 1000.0)
+      let rawSec = CMTimeGetSeconds(player.currentTime())
+      let currentMs = rawSec.isFinite ? Int(rawSec * 1000.0) : posMs
       if abs(currentMs - posMs) > 200 {
         let target = CMTime(seconds: Double(posMs) / 1000.0, preferredTimescale: 1000)
         player.seek(to: target, toleranceBefore: .zero, toleranceAfter: .zero)

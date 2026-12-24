@@ -35,10 +35,10 @@ pub use params::{
     YuvFormat, YuvFrame,
 };
 pub use pipeline::{
-    blend_channel, build_color_grade_uniform, build_composite_uniform, build_mask_chroma_uniform,
-    build_mask_chroma_uniform_with_cutout, build_sharpen_fx_uniform, build_text_overlay_uniform,
-    build_transform_uniform, build_yuv_uniform, RenderGraph, RenderedFrame,
-    SoftwareReferenceRenderer, INTERMEDIATE_FORMAT,
+    blend_channel, build_color_grade_uniform, build_color_grade_uniform_with_aspect,
+    build_composite_uniform, build_mask_chroma_uniform, build_mask_chroma_uniform_with_cutout,
+    build_sharpen_fx_uniform, build_text_overlay_uniform, build_transform_uniform,
+    build_yuv_uniform, RenderGraph, RenderedFrame, SoftwareReferenceRenderer, INTERMEDIATE_FORMAT,
 };
 pub use shaders::{validate_all_shaders, validate_shader, ALL_SHADERS};
 pub use text::{evaluate_text_animation, render_text_overlay, FontFace, TextAnimState};
@@ -223,8 +223,8 @@ mod tests {
 
         let skin_lin = [srgb_to_linear(skin[0]), srgb_to_linear(skin[1]), srgb_to_linear(skin[2])];
         let blue_lin = [srgb_to_linear(blue[0]), srgb_to_linear(blue[1]), srgb_to_linear(blue[2])];
-        let skin_out = grade_pixel_linear(skin_lin, [0.5, 0.5], 0, 0, &grade, &curves, None);
-        let blue_out = grade_pixel_linear(blue_lin, [0.5, 0.5], 0, 0, &grade, &curves, None);
+        let skin_out = grade_pixel_linear(skin_lin, [0.5, 0.5], 0, 0, 1.0, &grade, &curves, None);
+        let blue_out = grade_pixel_linear(blue_lin, [0.5, 0.5], 0, 0, 1.0, &grade, &curves, None);
 
         let skin_shift = (skin_out[0] - skin_lin[0]).abs() + (skin_out[2] - skin_lin[2]).abs();
         let blue_shift = (blue_out[0] - blue_lin[0]).abs() + (blue_out[2] - blue_lin[2]).abs();
@@ -579,5 +579,160 @@ mod tests {
             },
         );
         assert!(hal.get(8, 8)[0] > hal.get(8, 8)[2], "Halation should glow warm red/orange");
+    }
+
+    #[test]
+    fn default_zero_adjust_is_identity() {
+        let grade = ColorGradeParams::default();
+        let curves = RgbCurvesLut::default();
+        let samples = [
+            [0.0, 0.0, 0.0],
+            [0.05, 0.12, 0.2],
+            [0.18, 0.18, 0.18],
+            [0.42, 0.65, 0.31],
+            [0.85, 0.72, 0.91],
+            [1.0, 1.0, 1.0],
+        ];
+        for &rgb in &samples {
+            let out = grade_pixel_linear(rgb, [0.3, 0.7], 5, 9, 16.0 / 9.0, &grade, &curves, None);
+            for ch in 0..3 {
+                assert!(
+                    (out[ch] - rgb[ch]).abs() < 1e-4,
+                    "zero-adjust identity mismatch for {rgb:?}: out={out:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shadows_and_highlights_are_luma_selective() {
+        let curves = RgbCurvesLut::default();
+        let dark = [0.08, 0.08, 0.08];
+        let bright = [0.85, 0.85, 0.85];
+
+        let mut sh_grade = ColorGradeParams::default();
+        sh_grade.adjust.shadows = 0.8;
+        let dark_sh = grade_pixel_linear(dark, [0.5, 0.5], 0, 0, 1.0, &sh_grade, &curves, None);
+        let bright_sh = grade_pixel_linear(bright, [0.5, 0.5], 0, 0, 1.0, &sh_grade, &curves, None);
+        let dark_rel = (dark_sh[0] - dark[0]) / dark[0];
+        let bright_rel = (bright_sh[0] - bright[0]) / bright[0];
+        assert!(
+            dark_rel > bright_rel + 0.15,
+            "shadows should affect darks strongly: dark_rel={dark_rel}, bright_rel={bright_rel}"
+        );
+
+        let mut hi_grade = ColorGradeParams::default();
+        hi_grade.adjust.highlights = -0.8;
+        let dark_hi = grade_pixel_linear(dark, [0.5, 0.5], 0, 0, 1.0, &hi_grade, &curves, None);
+        let bright_hi = grade_pixel_linear(bright, [0.5, 0.5], 0, 0, 1.0, &hi_grade, &curves, None);
+        let dark_drop = (dark[0] - dark_hi[0]) / dark[0];
+        let bright_drop = (bright[0] - bright_hi[0]) / bright[0];
+        assert!(
+            bright_drop > dark_drop + 0.15,
+            "highlights should affect brights strongly: dark_drop={dark_drop}, bright_drop={bright_drop}"
+        );
+    }
+
+    #[test]
+    fn vignette_is_aspect_ratio_aware() {
+        let curves = RgbCurvesLut::default();
+        let mut grade = ColorGradeParams::default();
+        grade.adjust.vignette = 0.9;
+        let rgb = [0.5, 0.5, 0.5];
+
+        // Pack aspect ratio into ColorGradeUniform.flags2[3] and verify 16-byte alignment.
+        let u = build_color_grade_uniform_with_aspect(&grade, false, 17, 16.0 / 9.0);
+        assert_eq!(std::mem::size_of::<params::ColorGradeUniform>() % 16, 0);
+        assert!((u.flags2[3] - 16.0 / 9.0).abs() < 1e-4);
+
+        // At horizontal side (0.1, 0.5), 16:9 darkens significantly more than 9:16.
+        let wide_side =
+            grade_pixel_linear(rgb, [0.1, 0.5], 0, 0, 16.0 / 9.0, &grade, &curves, None);
+        let tall_side =
+            grade_pixel_linear(rgb, [0.1, 0.5], 0, 0, 9.0 / 16.0, &grade, &curves, None);
+        assert!(
+            wide_side[0] < tall_side[0],
+            "16:9 horizontal edge should darken more than 9:16: wide={}, tall={}",
+            wide_side[0],
+            tall_side[0]
+        );
+    }
+
+    #[test]
+    fn film_grain_is_clean_at_zero_midtone_weighted_and_deterministic() {
+        let curves = RgbCurvesLut::default();
+        let mid = [0.5, 0.5, 0.5];
+        let black = [0.0, 0.0, 0.0];
+
+        // Zero grain is strictly clean.
+        let clean_grade = ColorGradeParams::default();
+        let out_clean = grade_pixel_linear(mid, [0.5, 0.5], 11, 23, 1.0, &clean_grade, &curves, None);
+        assert!((out_clean[0] - mid[0]).abs() < 1e-6);
+
+        // Non-zero grain is deterministic for same frame_index and varies across frames.
+        let mut grain_grade = ColorGradeParams {
+            frame_index: 42,
+            ..Default::default()
+        };
+        grain_grade.adjust.grain = 0.8;
+        let g1 = grade_pixel_linear(mid, [0.5, 0.5], 11, 23, 1.0, &grain_grade, &curves, None);
+        let g2 = grade_pixel_linear(mid, [0.5, 0.5], 11, 23, 1.0, &grain_grade, &curves, None);
+        assert_eq!(g1, g2);
+
+        grain_grade.frame_index = 43;
+        let g3 = grade_pixel_linear(mid, [0.5, 0.5], 11, 23, 1.0, &grain_grade, &curves, None);
+        assert_ne!(g1, g3);
+
+        // Midtone grain amplitude strictly exceeds pure-black amplitude over a sample grid.
+        let mut mid_var = 0.0f32;
+        let mut blk_var = 0.0f32;
+        for y in 0..8 {
+            for x in 0..8 {
+                let om = grade_pixel_linear(mid, [0.5, 0.5], x, y, 1.0, &grain_grade, &curves, None);
+                let ob = grade_pixel_linear(black, [0.5, 0.5], x, y, 1.0, &grain_grade, &curves, None);
+                mid_var += (om[0] - mid[0]).abs();
+                blk_var += (ob[0] - black[0]).abs();
+            }
+        }
+        assert!(
+            mid_var > blk_var * 2.0,
+            "midtone grain should exceed pure-black grain: mid_var={mid_var}, blk_var={blk_var}"
+        );
+    }
+
+    #[test]
+    fn curves_handle_duplicate_x_unsorted_points_nonfinite_and_fallback() {
+        // Unsorted points with duplicate X should sort/dedup cleanly without div-by-zero.
+        let unsorted_dup = [
+            CurvePoint::new(1.0, 1.0),
+            CurvePoint::new(0.5, 0.4),
+            CurvePoint::new(0.5, 0.6),
+            CurvePoint::new(0.0, 0.0),
+        ];
+        let spline = MonotoneSpline::from_points(&unsorted_dup).expect("valid after dedup");
+        assert!((spline.evaluate(0.0) - 0.0).abs() < 1e-6);
+        assert!((spline.evaluate(1.0) - 1.0).abs() < 1e-6);
+        assert!((spline.evaluate(0.5) - 0.6).abs() < 1e-4);
+
+        // Non-finite coords (NaN and Inf) must be rejected.
+        assert!(MonotoneSpline::from_points(&[
+            CurvePoint::new(f32::NAN, 0.0),
+            CurvePoint::new(1.0, 1.0),
+        ])
+        .is_err());
+        assert!(MonotoneSpline::from_points(&[
+            CurvePoint::new(0.0, f32::INFINITY),
+            CurvePoint::new(1.0, 1.0),
+        ])
+        .is_err());
+
+        // Collapsed X points fall back cleanly to identity in bake_or_identity.
+        let collapsed = RgbCurves {
+            master: vec![CurvePoint::new(0.5, 0.2), CurvePoint::new(0.5, 0.8)],
+            ..Default::default()
+        };
+        let lut = RgbCurvesLut::bake_or_identity(&collapsed);
+        assert!(lut.is_identity);
+        assert!((lut.sample_channel(0, 0.35) - 0.35).abs() < 1e-3);
     }
 }

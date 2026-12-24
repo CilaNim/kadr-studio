@@ -667,4 +667,313 @@ mod tests {
             assert_eq!(back, fx);
         }
     }
+
+    #[test]
+    fn keyframes_evaluate_edge_cases_and_normalize() {
+        let mut track = KeyframeTrack::<f64>::new();
+        // 0 keys -> None.
+        assert_eq!(track.evaluate(secs(1.0)), None);
+
+        // 1 key -> constant everywhere.
+        track.set(secs(2.0), 42.0, Easing::EaseInOut);
+        assert_eq!(track.evaluate(secs(0.0)), Some(42.0));
+        assert_eq!(track.evaluate(secs(2.0)), Some(42.0));
+        assert_eq!(track.evaluate(secs(9.0)), Some(42.0));
+
+        // Directly inject unsorted + duplicate timestamps to verify hardened evaluate().
+        track.frames = vec![
+            Keyframe::new(secs(4.0), 10.0, Easing::Linear),
+            Keyframe::new(secs(0.0), 0.0, Easing::Linear),
+            Keyframe::new(secs(2.0), 2.0, Easing::Linear),
+            Keyframe::new(secs(2.0), 6.0, Easing::Linear),
+        ];
+        assert_eq!(track.evaluate(TimeUs(-500_000)), Some(0.0));
+        assert_eq!(track.evaluate(secs(2.0)), Some(6.0)); // last duplicate wins
+        assert_eq!(track.evaluate(secs(10.0)), Some(10.0));
+        let mid = track.evaluate(secs(3.0)).expect("interpolated value");
+        assert!(mid.is_finite());
+        assert!((mid - 8.0).abs() < 1e-6);
+
+        // Normalize sorts and deduplicates keeping the last entry per timestamp.
+        track.normalize();
+        assert_eq!(track.len(), 3);
+        assert_eq!(track.frames[0].time_us, secs(0.0));
+        assert_eq!(track.frames[1].time_us, secs(2.0));
+        assert!((track.frames[1].value - 6.0).abs() < 1e-6);
+        assert_eq!(track.frames[2].time_us, secs(4.0));
+        assert!((track.evaluate(secs(1.0)).expect("val") - 3.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_automontage_single_undo_redo_restores_all_tracks() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        // Seed existing main clip + non-text overlay sticker (must survive ApplyAutoMontage).
+        let orig_main = Clip::new_video(MediaId::new(), secs(4.0));
+        let orig_main_id = orig_main.id;
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: orig_main })
+            .unwrap();
+
+        let mut sticker_track = OverlayTrack::new("Stickers", OverlayTrackKind::Sticker, 1);
+        let sticker_clip = Clip::new_with_kind(ClipKind::Sticker, None, secs(2.0));
+        let sticker_id = sticker_clip.id;
+        sticker_track.clips.push(sticker_clip);
+        proj.overlay_tracks.push(sticker_track);
+
+        // Apply auto-montage when no audio or text track exists yet.
+        let m1 = Clip::new_video(MediaId::new(), secs(2.0));
+        let m2 = Clip::new_video(MediaId::new(), secs(3.0));
+        let m1_id = m1.id;
+        let a1 = Clip::new_audio(MediaId::new(), secs(5.0));
+        let a1_id = a1.id;
+        let t1 = Clip::new_text(
+            TextStyleConfig {
+                text: "Hello".to_string(),
+                ..TextStyleConfig::default()
+            },
+            secs(2.0),
+        );
+        let t1_id = t1.id;
+
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ApplyAutoMontage {
+                    main_clips: vec![m1, m2],
+                    audio_clips: vec![a1],
+                    text_clips: vec![t1],
+                },
+            )
+            .unwrap();
+
+        assert_eq!(proj.main_track.clips.len(), 2);
+        assert_eq!(proj.main_track.clips[0].id, m1_id);
+        assert!(proj.main_track.check_ripple_invariant());
+        assert_eq!(proj.main_track.total_duration_us(), secs(5.0));
+        assert_eq!(proj.audio_tracks.len(), 1);
+        assert_eq!(proj.audio_tracks[0].clips[0].id, a1_id);
+        // Sticker overlay track preserved alongside newly created text track.
+        assert_eq!(proj.overlay_tracks.len(), 2);
+        assert_eq!(proj.overlay_tracks[0].clips[0].id, sticker_id);
+        assert_eq!(proj.overlay_tracks[1].kind, OverlayTrackKind::Text);
+        assert_eq!(proj.overlay_tracks[1].clips[0].id, t1_id);
+
+        // Single undo restores pre-montage state completely.
+        assert!(stack.undo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips.len(), 1);
+        assert_eq!(proj.main_track.clips[0].id, orig_main_id);
+        assert!(proj.audio_tracks.is_empty());
+        assert_eq!(proj.overlay_tracks.len(), 1);
+        assert_eq!(proj.overlay_tracks[0].clips[0].id, sticker_id);
+
+        // Single redo re-applies the montage cleanly.
+        assert!(stack.redo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips.len(), 2);
+        assert_eq!(proj.main_track.clips[0].id, m1_id);
+        assert_eq!(proj.audio_tracks.len(), 1);
+        assert_eq!(proj.audio_tracks[0].clips[0].id, a1_id);
+        assert_eq!(proj.overlay_tracks.len(), 2);
+        assert_eq!(proj.overlay_tracks[1].clips[0].id, t1_id);
+    }
+
+    #[test]
+    fn short_clip_transition_clamping_and_effective_duration() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let c0 = Clip::new_video(MediaId::new(), secs(5.0));
+        let c1 = Clip::new_video(MediaId::new(), TimeUs::from_millis(400));
+        let c2 = Clip::new_video(MediaId::new(), secs(2.0));
+
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c0 })
+            .unwrap();
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c1 })
+            .unwrap();
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: c2 })
+            .unwrap();
+
+        let requested = TransitionConfig::new(TransitionType::Dissolve, secs(1.0));
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ApplyTransitionToAll {
+                    transition: Some(requested),
+                },
+            )
+            .unwrap();
+
+        // c0 has no transition_in; c1 clamped to c1/2 = 200ms; c2 clamped to min(c2/2, c1/2) = 200ms.
+        assert_eq!(proj.main_track.clips[0].transition_in, None);
+        assert_eq!(
+            proj.main_track.clips[1].transition_in.unwrap().duration_us,
+            TimeUs::from_millis(200)
+        );
+        assert_eq!(
+            proj.main_track.clips[2].transition_in.unwrap().duration_us,
+            TimeUs::from_millis(200)
+        );
+
+        // Verify Clip::effective_transition_in_us directly for oversized and None transitions.
+        let mut clip = Clip::new_video(MediaId::new(), TimeUs::from_millis(600));
+        assert_eq!(clip.effective_transition_in_us(Some(secs(2.0))), TimeUs::ZERO);
+        clip.transition_in = Some(TransitionConfig::new(TransitionType::None, secs(1.0)));
+        assert_eq!(clip.effective_transition_in_us(Some(secs(2.0))), TimeUs::ZERO);
+        clip.transition_in = Some(TransitionConfig::new(TransitionType::CrossZoom, secs(5.0)));
+        assert_eq!(
+            clip.effective_transition_in_us(Some(TimeUs::from_millis(300))),
+            TimeUs::from_millis(150)
+        );
+
+        // Undo and redo preserve exact per-clip clamped values.
+        assert!(stack.undo(&mut proj).unwrap());
+        assert_eq!(proj.main_track.clips[1].transition_in, None);
+        assert!(stack.redo(&mut proj).unwrap());
+        assert_eq!(
+            proj.main_track.clips[1].transition_in.unwrap().duration_us,
+            TimeUs::from_millis(200)
+        );
+    }
+
+    #[test]
+    fn speed_curve_nan_and_negative_guards() {
+        let src_dur = secs(5.0);
+        for bad_rate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 0.0, -3.5] {
+            let speed = SpeedConfig::Regular {
+                rate: bad_rate,
+                keep_pitch: true,
+            };
+            assert!(speed.speed_at(f64::NAN).is_finite());
+            assert!(speed.speed_at(0.5) >= MIN_SPEED);
+            assert!(speed.integrate_inverse_speed(f64::NAN).abs() < 1e-12);
+            let dur = speed.output_duration_us(src_dur);
+            assert!(dur.0 > 0);
+            assert!(speed.source_to_output_us(secs(2.0), src_dur).0 >= 0);
+            let back = speed.output_to_source_us(secs(1.0), src_dur);
+            assert!((0..=src_dur.0).contains(&back.0));
+        }
+
+        let corrupted_curve = SpeedConfig::Curve {
+            points: vec![
+                SpeedControlPoint {
+                    u: 0.0,
+                    speed: f64::NAN,
+                },
+                SpeedControlPoint {
+                    u: 0.5,
+                    speed: -2.0,
+                },
+                SpeedControlPoint {
+                    u: 1.0,
+                    speed: 0.0,
+                },
+            ],
+            preset: None,
+        };
+        assert!(corrupted_curve.speed_at(0.25).is_finite());
+        assert!(corrupted_curve.speed_at(f64::NAN).is_finite());
+        let integral = corrupted_curve.integrate_inverse_speed(1.0);
+        assert!(integral.is_finite() && integral >= 0.0);
+        let dur = corrupted_curve.output_duration_us(src_dur);
+        assert!(dur.0 > 0);
+        let mapped = corrupted_curve.output_to_source_us(TimeUs(dur.0 / 2), src_dur);
+        assert!((0..=src_dur.0).contains(&mapped.0));
+    }
+
+    #[test]
+    fn trim_slip_replace_respect_source_bounds() {
+        let mut proj = sample_project();
+        let mut stack = CommandStack::default();
+
+        let media_a = MediaId::new();
+        proj.media_durations.insert(media_a, secs(10.0));
+        let mut clip = Clip::new_video(media_a, secs(4.0));
+        clip.source_in_us = secs(2.0);
+        clip.source_out_us = secs(6.0);
+        let cid = clip.id;
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip })
+            .unwrap();
+
+        // Slip past start and end clamps strictly inside 0..=10s.
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::SlipClip {
+                    clip_id: cid,
+                    source_delta_us: secs(-20.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips[0].source_in_us, secs(0.0));
+        assert_eq!(proj.main_track.clips[0].source_out_us, secs(4.0));
+
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::SlipClip {
+                    clip_id: cid,
+                    source_delta_us: secs(20.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips[0].source_in_us, secs(6.0));
+        assert_eq!(proj.main_track.clips[0].source_out_us, secs(10.0));
+
+        // Trim end beyond media duration clamps at media duration.
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::TrimClip {
+                    clip_id: cid,
+                    edge: TrimEdge::End,
+                    new_timeline_edge_us: secs(20.0),
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips[0].source_out_us, secs(10.0));
+
+        // Replace with shorter 2.5s video keeps strictly within 0..=2.5s.
+        let media_short = MediaId::new();
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::ReplaceClip {
+                    clip_id: cid,
+                    new_media_ref: media_short,
+                    new_media_duration_us: Some(secs(2.5)),
+                    new_source_in_us: Some(secs(1.0)),
+                },
+            )
+            .unwrap();
+        assert_eq!(proj.main_track.clips[0].source_in_us, secs(0.0));
+        assert_eq!(proj.main_track.clips[0].source_out_us, secs(2.5));
+
+        // Undo restores previous 6..10s clip.
+        stack.undo(&mut proj).unwrap();
+        assert_eq!(proj.main_track.clips[0].source_in_us, secs(6.0));
+        assert_eq!(proj.main_track.clips[0].source_out_us, secs(10.0));
+
+        // TrimStart on an ultra-short clip (< 1ms) must never panic.
+        let tiny = Clip::new_video(MediaId::new(), TimeUs(500));
+        let tiny_id = tiny.id;
+        stack
+            .execute(&mut proj, TimelineCommand::AddMainClip { clip: tiny })
+            .unwrap();
+        stack
+            .execute(
+                &mut proj,
+                TimelineCommand::TrimClip {
+                    clip_id: tiny_id,
+                    edge: TrimEdge::Start,
+                    new_timeline_edge_us: secs(99.0),
+                },
+            )
+            .unwrap();
+        assert!(proj.main_track.clips[1].source_in_us <= proj.main_track.clips[1].source_out_us);
+    }
 }

@@ -303,4 +303,34 @@ class AppStrings {
   String get exportDone => t('Видео сохранено', 'Export complete');
   String get exportCancelled => t('Экспорт отменён', 'Export cancelled');
   String get eta => t('Осталось', 'ETA');
+
+  // Auto-Montage
+  String get autoMontage => t('ИИ-автомонтаж', 'Auto-montage');
+  String get autoMontageSub => t('Подберём кадры, ритм, переходы и цвет', 'Smart cuts, beat sync, transitions, and color');
+  String get buildCut => t('Собрать ролик', 'Build cut');
+  String get rerollCut => t('Другой вариант (Re-roll)', 'Try another cut (Re-roll)');
+  String get openOnTimeline => t('Открыть на таймлайне', 'Open on timeline');
+  String get pickMediaFiles => t('Выбрать клипы', 'Pick clips');
+  String get pickMusicFile => t('Выбрать музыку', 'Pick music');
+  String get usingProjectMedia => t('Клипы текущего проекта', 'Using project clips');
+  String get usingProjectMusic => t('Музыка текущего проекта', 'Using project music');
+  String get targetDuration => t('Длительность', 'Length');
+  String get durationAuto => t('Авто', 'Auto');
+  String get cutPace => t('Темп нарезки', 'Cut pace');
+  String get transitionFreq => t('Частота переходов', 'Transitions');
+  String get autoColor => t('Автоцвет', 'Auto color');
+  String get autoSpeedRamp => t('Рампы скорости', 'Speed ramps');
+  String get trimSilence => t('Вырезать паузы', 'Trim silence');
+  String get addAutoSubtitles => t('Субтитры (Whisper)', 'Subtitles (Whisper)');
+  String get autoMontageReady => t('Ролик собран', 'Cut ready');
+  String get autoMontageCancelled => t('Сборка отменена', 'Cancelled');
+  String autoMontageStageLabel(AutoMontageStage s) => switch (s) {
+        AutoMontageStage.idle => '',
+        AutoMontageStage.analyzingVideo => t('Анализ кадров...', 'Scanning footage...'),
+        AutoMontageStage.analyzingAudio => t('Поиск битов и пауз...', 'Detecting beats & pauses...'),
+        AutoMontageStage.scoring => t('Отбор лучших моментов...', 'Scoring best shots...'),
+        AutoMontageStage.assembling => t('Сборка таймлайна...', 'Assembling timeline...'),
+        AutoMontageStage.complete => t('Готово', 'Done'),
+        AutoMontageStage.cancelled => t('Отменено', 'Cancelled'),
+      };
 }

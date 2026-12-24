@@ -12,7 +12,8 @@ pub use api::{
     audio_extract_from_video, audio_process_denoise, audio_process_voice_changer,
     audio_query_waveform, audio_set_denoise, audio_set_fade, audio_set_voice_changer,
     audio_set_volume, audio_snap_to_beats, audio_voiceover_begin, audio_voiceover_finish,
-    audio_voiceover_push, audio_voiceover_tick, canvas_set_aspect, canvas_set_background,
+    audio_voiceover_push, audio_voiceover_tick, automontage_cancel, automontage_presets,
+    automontage_reroll, automontage_run, canvas_set_aspect, canvas_set_background,
     clip_set_blend_mode, clip_set_chroma_key, clip_set_cutout, clip_set_fx, clip_set_mask,
     clip_set_transition_in, color_apply_builtin_lut, color_apply_to_all_main, color_last_histogram,
     color_list_builtin_luts, color_load_cube_lut, color_set_adjust, color_set_hsl,
@@ -491,9 +492,118 @@ mod tests {
             assert_eq!(&wav[8..12], b"WAVE");
         }
 
-        // 4. ML model registry exposes all 5 on-demand models.
-        assert_eq!(ml_list_models(&handle).len(), 5);
+        // 4. ML model registry exposes all 6 on-demand models (incl. automontage-scorer-int8).
+        assert_eq!(ml_list_models(&handle).len(), 6);
         assert_eq!(ml_storage_usage(&handle).unwrap().total_bytes, 0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn automontage_run_reroll_undo_redo_work() {
+        use engine_automontage::{
+            AutoMontageConfig, AutoMontageStyle, FrameSample, SourceMediaInput,
+            SubtitleSegmentInput,
+        };
+
+        let (handle, dir) = test_session("automontage");
+        assert_eq!(automontage_presets(&handle).len(), 5);
+
+        // Seed an initial clip so undo rollback can be verified against pre-montage state.
+        let orig_media = MediaId::new();
+        let _ = timeline_add_main_clip(&handle, orig_media, 2_000_000, None, 1280, 720, 10)
+            .unwrap();
+        assert_eq!(project_summary(&handle).main_clip_count, 1);
+
+        let make_frame = |ts: i64, tile: usize, lo: u8, hi: u8| -> FrameSample {
+            let (w, h) = (32u32, 18u32);
+            let mut luma = vec![lo; (w * h) as usize];
+            for y in 0..h as usize {
+                for x in 0..w as usize {
+                    if ((x / tile) + (y / tile)).is_multiple_of(2) {
+                        luma[y * w as usize + x] = hi;
+                    }
+                }
+            }
+            FrameSample {
+                timestamp_us: ts,
+                width: w,
+                height: h,
+                luma_or_rgba: luma,
+                is_rgba: false,
+                subject_mask_score: Some(0.8),
+            }
+        };
+
+        let sources = vec![
+            SourceMediaInput {
+                media_id: MediaId::new(),
+                label: "Scene A".into(),
+                duration_us: 6_000_000,
+                width: 1920,
+                height: 1080,
+                frames: (0..12)
+                    .map(|i| make_frame(i * 500_000, 2, 40, 210))
+                    .collect(),
+                audio_pcm: Vec::new(),
+                sample_rate: 48_000,
+                channels: 1,
+            },
+            SourceMediaInput {
+                media_id: MediaId::new(),
+                label: "Scene B".into(),
+                duration_us: 6_000_000,
+                width: 1920,
+                height: 1080,
+                frames: (0..12)
+                    .map(|i| make_frame(i * 500_000, 3, 55, 220))
+                    .collect(),
+                audio_pcm: Vec::new(),
+                sample_rate: 48_000,
+                channels: 1,
+            },
+        ];
+
+        let cfg = AutoMontageConfig::for_style(AutoMontageStyle::DynamicReels, 6_000_000, 100);
+        let subs = vec![SubtitleSegmentInput {
+            start_us: 0,
+            end_us: 1_500_000,
+            text: "Привет".into(),
+        }];
+
+        let mut progress_hits = 0usize;
+        let run1 = automontage_run(&handle, cfg, sources, None, Some(subs), 100, |_| {
+            progress_hits += 1;
+        })
+        .unwrap();
+        assert!(progress_hits > 0);
+        assert!(run1.clip_count > 0);
+        assert!(run1.total_duration_us > 0);
+        assert_eq!(run1.seed, 100);
+        assert_eq!(
+            project_summary(&handle).main_clip_count,
+            run1.clip_count
+        );
+
+        let reroll = automontage_reroll(&handle, 200, |_| {}).unwrap();
+        assert_eq!(reroll.seed, 101);
+        assert!(reroll.clip_count > 0);
+
+        // Undo restores run1, second undo restores original single clip.
+        assert!(timeline_undo(&handle, 300).unwrap());
+        assert_eq!(
+            project_summary(&handle).main_clip_count,
+            run1.clip_count
+        );
+        assert!(timeline_undo(&handle, 400).unwrap());
+        assert_eq!(project_summary(&handle).main_clip_count, 1);
+
+        // Redo re-applies run1 cleanly.
+        assert!(timeline_redo(&handle, 500).unwrap());
+        assert_eq!(
+            project_summary(&handle).main_clip_count,
+            run1.clip_count
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

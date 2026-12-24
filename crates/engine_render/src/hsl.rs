@@ -247,6 +247,7 @@ pub fn grade_pixel_linear(
     uv: [f32; 2],
     px_x: u32,
     px_y: u32,
+    aspect_ratio: f32,
     params: &ColorGradeParams,
     curves_lut: &RgbCurvesLut,
     lut3d: Option<&Lut3D>,
@@ -275,11 +276,11 @@ pub fn grade_pixel_linear(
         }
     }
 
-    // 4. Highlights & Shadows luma-masked recovery (linear).
+    // 4. Highlights & Shadows luma-masked recovery (Rec.709 linear luma).
     if a.highlights.abs() > 1e-6 || a.shadows.abs() > 1e-6 {
         let l = rec709_luma(rgb);
-        let shadow_mask = 1.0 - smoothstep(0.05, 0.55, l);
-        let high_mask = smoothstep(0.35, 0.95, l);
+        let shadow_mask = 1.0 - smoothstep(0.0, 0.55, l);
+        let high_mask = smoothstep(0.45, 1.0, l);
         let factor = (1.0 + a.shadows * 0.55 * shadow_mask + a.highlights * 0.55 * high_mask)
             .max(0.1);
         rgb = [rgb[0] * factor, rgb[1] * factor, rgb[2] * factor];
@@ -354,23 +355,34 @@ pub fn grade_pixel_linear(
         srgb_to_linear(srgb[2]),
     ];
 
-    // 9. Radial vignette.
+    // 9. Aspect-ratio-aware elliptical vignette.
     if a.vignette.abs() > 1e-6 {
-        let dx = uv[0] - 0.5;
+        let aspect = if aspect_ratio.is_finite() {
+            aspect_ratio.clamp(0.25, 4.0)
+        } else {
+            1.0
+        };
+        let dx = (uv[0] - 0.5) * aspect;
         let dy = uv[1] - 0.5;
-        let dist = (dx * dx + dy * dy).sqrt() * std::f32::consts::SQRT_2;
+        let norm = (0.5 * (aspect * aspect + 1.0).sqrt()).max(1e-4);
+        let dist = (dx * dx + dy * dy).sqrt() / norm;
         let vig = smoothstep(0.35, 1.05, dist);
         let gain = (1.0 - a.vignette * 0.85 * vig).clamp(0.0, 2.0);
         out = [out[0] * gain, out[1] * gain, out[2] * gain];
     }
 
-    // 10. Deterministic frame-seeded film grain.
+    // 10. Deterministic midtone-blended frame-seeded film grain.
     if a.grain > 1e-6 {
-        let noise = frame_grain_noise(px_x, px_y, params.frame_index) * a.grain * 0.06;
+        let mid_w = (1.0 - (2.0 * rec709_luma(out) - 1.0).abs()).clamp(0.15, 1.0);
+        let noise = frame_grain_noise(px_x, px_y, params.frame_index) * a.grain * 0.06 * mid_w;
         for c in &mut out {
-            *c = (*c + noise).clamp(0.0, 1.0);
+            *c += noise;
         }
     }
 
-    out
+    [
+        out[0].clamp(0.0, 1.0),
+        out[1].clamp(0.0, 1.0),
+        out[2].clamp(0.0, 1.0),
+    ]
 }

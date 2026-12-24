@@ -124,6 +124,11 @@ pub enum TimelineCommand {
     ApplyTransitionToAll {
         transition: Option<TransitionConfig>,
     },
+    ApplyAutoMontage {
+        main_clips: Vec<Clip>,
+        audio_clips: Vec<Clip>,
+        text_clips: Vec<Clip>,
+    },
 }
 
 /// Compact track container identifier (independent of transient Vec indices).
@@ -252,7 +257,19 @@ enum CommandDiff {
     },
     ApplyTransitionAllMain {
         old_transitions: Vec<(ClipId, Option<TransitionConfig>)>,
-        new_transition: Option<TransitionConfig>,
+        new_transitions: Vec<(ClipId, Option<TransitionConfig>)>,
+    },
+    ApplyAutoMontage {
+        old_main_clips: Vec<Clip>,
+        old_audio_tracks: Vec<(TrackId, Vec<Clip>)>,
+        old_text_tracks: Vec<(TrackId, Vec<Clip>)>,
+        created_audio_track: Option<AudioTrack>,
+        created_text_track: Option<OverlayTrack>,
+        target_audio_track_id: Option<TrackId>,
+        target_text_track_id: Option<TrackId>,
+        new_main_clips: Vec<Clip>,
+        new_audio_clips: Vec<Clip>,
+        new_text_clips: Vec<Clip>,
     },
 }
 
@@ -488,10 +505,8 @@ fn apply_command(project: &mut Project, cmd: TimelineCommand) -> Result<CommandD
 
             match edge {
                 TrimEdge::Start => {
-                    let clamped_edge = new_timeline_edge_us.clamp(
-                        TimeUs::ZERO,
-                        cur_end - MIN_CLIP_DURATION_US,
-                    );
+                    let max_start = (cur_end - MIN_CLIP_DURATION_US).max_zero();
+                    let clamped_edge = new_timeline_edge_us.clamp(TimeUs::ZERO, max_start);
                     let delta_out = clamped_edge - old_start;
                     let delta_src = if clip_ref.frozen {
                         delta_out
@@ -503,10 +518,11 @@ fn apply_command(project: &mut Project, cmd: TimelineCommand) -> Result<CommandD
 
                     if delta_out >= TimeUs::ZERO {
                         // Trimming inward (shortening from the start).
+                        let min_span = MIN_CLIP_DURATION_US.min(src_dur.max_zero());
                         if clip_ref.reversed {
-                            new_out = (old_out - delta_src).max(old_in + MIN_CLIP_DURATION_US);
+                            new_out = (old_out - delta_src).max(old_in + min_span);
                         } else {
-                            new_in = (old_in + delta_src).min(old_out - MIN_CLIP_DURATION_US);
+                            new_in = (old_in + delta_src).min(old_out - min_span);
                         }
                         let (_, right_kf) = old_kf.split_at(delta_out);
                         new_kf = right_kf;
@@ -623,7 +639,7 @@ fn apply_command(project: &mut Project, cmd: TimelineCommand) -> Result<CommandD
             let old_out = clip_ref.source_out_us;
             let span = old_out - old_in;
 
-            let min_delta = -old_in.0;
+            let min_delta = (-old_in.0).min(0);
             let max_delta = media_limit.map_or(i64::MAX, |lim| (lim.0 - old_out.0).max(0));
             let clamped_delta = TimeUs(source_delta_us.0.clamp(min_delta, max_delta));
             let new_in = old_in + clamped_delta;
@@ -761,11 +777,29 @@ fn apply_command(project: &mut Project, cmd: TimelineCommand) -> Result<CommandD
             let old_media_ref = clip_ref.media_ref;
             let old_source_in = clip_ref.source_in_us;
             let old_source_out = clip_ref.source_out_us;
-            let preserved_span = old_source_out - old_source_in;
+            let clip_kind = clip_ref.kind;
+            let clip_frozen = clip_ref.frozen;
+            let preserved_span = (old_source_out - old_source_in).max_zero();
 
             // Preserve duration, speed, color_grade, mask, chroma_key, keyframes, transform, fx, transitions.
-            let new_source_in = new_source_in_us.unwrap_or(old_source_in).max_zero();
-            let new_source_out = new_source_in + preserved_span;
+            let mut new_source_in = new_source_in_us.unwrap_or(old_source_in).max_zero();
+            let mut new_source_out = new_source_in + preserved_span;
+            if let Some(media_dur) = new_media_duration_us {
+                let media_dur = media_dur.max_zero();
+                if media_dur.0 > 0 && clip_kind != ClipKind::Photo && !clip_frozen {
+                    if media_dur >= preserved_span {
+                        // Shift window earlier if needed so both duration and 0..=media_dur hold.
+                        if new_source_out > media_dur {
+                            new_source_in = (media_dur - preserved_span).max_zero();
+                            new_source_out = new_source_in + preserved_span;
+                        }
+                    } else {
+                        // Replacement media is shorter than slot: keep strictly within 0..=media_dur.
+                        new_source_in = TimeUs::ZERO;
+                        new_source_out = media_dur;
+                    }
+                }
+            }
 
             let old_media_entry = new_media_duration_us.map(|_| {
                 (
@@ -1051,16 +1085,114 @@ fn apply_command(project: &mut Project, cmd: TimelineCommand) -> Result<CommandD
 
         TimelineCommand::ApplyTransitionToAll { transition } => {
             let mut old_transitions = Vec::with_capacity(project.main_track.clips.len());
+            let mut new_transitions = Vec::with_capacity(project.main_track.clips.len());
+            let mut prev_dur: Option<TimeUs> = None;
             for (idx, clip) in project.main_track.clips.iter_mut().enumerate() {
-                if idx == 0 {
-                    continue;
+                let curr_dur = clip.timeline_duration_us();
+                if idx > 0 {
+                    old_transitions.push((clip.id, clip.transition_in));
+                    let clamped_tr = transition.map(|mut tr| {
+                        let prev_half = TimeUs(prev_dur.unwrap_or(curr_dur).0.max(0) / 2);
+                        let curr_half = TimeUs(curr_dur.0.max(0) / 2);
+                        let max_dur = curr_half.min(prev_half);
+                        tr.duration_us = tr.duration_us.clamp(TimeUs::ZERO, max_dur);
+                        tr
+                    });
+                    clip.transition_in = clamped_tr;
+                    new_transitions.push((clip.id, clamped_tr));
                 }
-                old_transitions.push((clip.id, clip.transition_in));
-                clip.transition_in = transition;
+                prev_dur = Some(curr_dur);
             }
             Ok(CommandDiff::ApplyTransitionAllMain {
                 old_transitions,
-                new_transition: transition,
+                new_transitions,
+            })
+        }
+
+        TimelineCommand::ApplyAutoMontage {
+            main_clips,
+            audio_clips,
+            text_clips,
+        } => {
+            for clip in main_clips
+                .iter()
+                .chain(audio_clips.iter())
+                .chain(text_clips.iter())
+            {
+                clip.validate()?;
+            }
+
+            let old_main_clips = std::mem::replace(&mut project.main_track.clips, main_clips);
+            project.main_track.ripple_reflow();
+            let new_main_clips = project.main_track.clips.clone();
+
+            let mut old_audio_tracks = Vec::with_capacity(project.audio_tracks.len());
+            for track in &mut project.audio_tracks {
+                old_audio_tracks.push((track.id, std::mem::take(&mut track.clips)));
+            }
+            let mut created_audio_track = None;
+            let target_audio_track_id = if !audio_clips.is_empty() {
+                if let Some(track) = project.audio_tracks.first_mut() {
+                    track.clips = audio_clips.clone();
+                    Some(track.id)
+                } else {
+                    let mut track = AudioTrack::new("Auto-Montage Audio", AudioTrackKind::Music);
+                    track.clips = audio_clips.clone();
+                    let tid = track.id;
+                    created_audio_track = Some(track.clone());
+                    project.audio_tracks.push(track);
+                    Some(tid)
+                }
+            } else {
+                None
+            };
+
+            let mut old_text_tracks = Vec::new();
+            for track in &mut project.overlay_tracks {
+                if track.kind == OverlayTrackKind::Text {
+                    old_text_tracks.push((track.id, std::mem::take(&mut track.clips)));
+                }
+            }
+            let mut created_text_track = None;
+            let target_text_track_id = if !text_clips.is_empty() {
+                if let Some(track) = project
+                    .overlay_tracks
+                    .iter_mut()
+                    .find(|t| t.kind == OverlayTrackKind::Text)
+                {
+                    track.clips = text_clips.clone();
+                    Some(track.id)
+                } else {
+                    let next_z = project
+                        .overlay_tracks
+                        .iter()
+                        .map(|t| t.z_index)
+                        .max()
+                        .unwrap_or(0)
+                        + 1;
+                    let mut track =
+                        OverlayTrack::new("Auto-Montage Subtitles", OverlayTrackKind::Text, next_z);
+                    track.clips = text_clips.clone();
+                    let tid = track.id;
+                    created_text_track = Some(track.clone());
+                    project.overlay_tracks.push(track);
+                    Some(tid)
+                }
+            } else {
+                None
+            };
+
+            Ok(CommandDiff::ApplyAutoMontage {
+                old_main_clips,
+                old_audio_tracks,
+                old_text_tracks,
+                created_audio_track,
+                created_text_track,
+                target_audio_track_id,
+                target_text_track_id,
+                new_main_clips,
+                new_audio_clips: audio_clips,
+                new_text_clips: text_clips,
             })
         }
     }
@@ -1273,6 +1405,36 @@ fn revert_diff(project: &mut Project, diff: &CommandDiff) -> Result<(), Timeline
             }
             Ok(())
         }
+        CommandDiff::ApplyAutoMontage {
+            old_main_clips,
+            old_audio_tracks,
+            old_text_tracks,
+            created_audio_track,
+            created_text_track,
+            ..
+        } => {
+            project.main_track.clips = old_main_clips.clone();
+            project.main_track.ripple_reflow();
+
+            if let Some(created) = created_audio_track {
+                project.audio_tracks.retain(|t| t.id != created.id);
+            }
+            for (tid, prev_clips) in old_audio_tracks {
+                if let Some(track) = project.audio_tracks.iter_mut().find(|t| t.id == *tid) {
+                    track.clips = prev_clips.clone();
+                }
+            }
+
+            if let Some(created) = created_text_track {
+                project.overlay_tracks.retain(|t| t.id != created.id);
+            }
+            for (tid, prev_clips) in old_text_tracks {
+                if let Some(track) = project.overlay_tracks.iter_mut().find(|t| t.id == *tid) {
+                    track.clips = prev_clips.clone();
+                }
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1470,12 +1632,55 @@ fn reapply_diff(project: &mut Project, diff: &CommandDiff) -> Result<(), Timelin
             Ok(())
         }
         CommandDiff::ApplyTransitionAllMain {
-            old_transitions,
-            new_transition,
+            new_transitions, ..
         } => {
-            for (cid, _) in old_transitions {
+            for (cid, tr) in new_transitions {
                 if let Some(idx) = project.main_track.find_clip_index(*cid) {
-                    project.main_track.clips[idx].transition_in = *new_transition;
+                    project.main_track.clips[idx].transition_in = *tr;
+                }
+            }
+            Ok(())
+        }
+        CommandDiff::ApplyAutoMontage {
+            created_audio_track,
+            created_text_track,
+            target_audio_track_id,
+            target_text_track_id,
+            new_main_clips,
+            new_audio_clips,
+            new_text_clips,
+            ..
+        } => {
+            project.main_track.clips = new_main_clips.clone();
+            project.main_track.ripple_reflow();
+
+            for track in &mut project.audio_tracks {
+                track.clips.clear();
+            }
+            if let Some(created) = created_audio_track {
+                if !project.audio_tracks.iter().any(|t| t.id == created.id) {
+                    project.audio_tracks.push(created.clone());
+                }
+            }
+            if let Some(tid) = target_audio_track_id {
+                if let Some(track) = project.audio_tracks.iter_mut().find(|t| t.id == *tid) {
+                    track.clips = new_audio_clips.clone();
+                }
+            }
+
+            for track in &mut project.overlay_tracks {
+                if track.kind == OverlayTrackKind::Text {
+                    track.clips.clear();
+                }
+            }
+            if let Some(created) = created_text_track {
+                if !project.overlay_tracks.iter().any(|t| t.id == created.id) {
+                    project.overlay_tracks.push(created.clone());
+                }
+            }
+            if let Some(tid) = target_text_track_id {
+                if let Some(track) = project.overlay_tracks.iter_mut().find(|t| t.id == *tid) {
+                    track.clips = new_text_clips.clone();
                 }
             }
             Ok(())

@@ -23,6 +23,24 @@ class _ColorPanelState extends ConsumerState<ColorPanel> {
   CurveChannel _curveChannel = CurveChannel.master;
   HslChannel _hslChannel = HslChannel.red;
   int? _draggingCurveIdx;
+  KadrEngineBridge? _bridge;
+
+  @override
+  void initState() {
+    super.initState();
+    Future.microtask(() {
+      if (mounted) {
+        _bridge = ref.read(engineBridgeProvider);
+        _bridge?.beginEditSession();
+      }
+    });
+  }
+
+  @override
+  void dispose() {
+    _bridge?.commitEditSession();
+    super.dispose();
+  }
 
   static const List<String> _adjustKeys = [
     'exposure',
@@ -105,10 +123,25 @@ class _ColorPanelState extends ConsumerState<ColorPanel> {
                   child: Text(strings.applyToAll, style: const TextStyle(color: KadrColors.accentCyan, fontSize: 11)),
                 ),
                 IconButton(
+                  tooltip: strings.cancel,
+                  padding: EdgeInsets.zero,
+                  constraints: const BoxConstraints(),
+                  icon: const Icon(Icons.close_rounded, color: KadrColors.textSecondary, size: 20),
+                  onPressed: () {
+                    bridge.cancelEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
+                ),
+                const SizedBox(width: 6),
+                IconButton(
+                  tooltip: strings.confirm,
                   padding: EdgeInsets.zero,
                   constraints: const BoxConstraints(),
                   icon: const Icon(Icons.check_rounded, color: KadrColors.accentYellow, size: 22),
-                  onPressed: () => ref.read(activePanelProvider.notifier).state = EditorPanel.none,
+                  onPressed: () {
+                    bridge.commitEditSession();
+                    ref.read(activePanelProvider.notifier).state = EditorPanel.none;
+                  },
                 ),
               ],
             ),

@@ -1,4 +1,5 @@
 import 'dart:math' as math;
+import 'dart:ui' as ui;
 
 import 'package:flutter/material.dart';
 import 'package:flutter_riverpod/flutter_riverpod.dart';
@@ -220,9 +221,15 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                                     }
                                   }
                                 }
+                                final displayClip = activeVideo ?? selected;
+                                final colorMatrix = holdOriginal || displayClip == null
+                                    ? _identityColorMatrix
+                                    : _buildCompositeColorMatrix(displayClip.colorGrade);
+
+                                Widget stageContent;
                                 if (snap.previewTextureId != null && activeVideo != null) {
                                   final videoClip = activeVideo;
-                                  return ValueListenableBuilder<bool>(
+                                  stageContent = ValueListenableBuilder<bool>(
                                     valueListenable: bridge.hasNativeFrame,
                                     builder: (_, frameReady, __) {
                                       if (!frameReady) {
@@ -243,13 +250,7 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                                             child: Opacity(
                                               opacity: videoClip.transform.opacity.clamp(0.0, 1.0),
                                               child: ColorFiltered(
-                                                colorFilter: ColorFilter.matrix(
-                                                  holdOriginal
-                                                      ? _identityColorMatrix
-                                                      : _buildAdjustColorMatrix(
-                                                          videoClip.colorGrade.adjust,
-                                                        ),
-                                                ),
+                                                colorFilter: ColorFilter.matrix(colorMatrix),
                                                 child: Texture(textureId: snap.previewTextureId!),
                                               ),
                                             ),
@@ -258,13 +259,54 @@ class _PreviewStageState extends ConsumerState<PreviewStage> {
                                       );
                                     },
                                   );
+                                } else {
+                                  stageContent = ColorFiltered(
+                                    colorFilter: ColorFilter.matrix(colorMatrix),
+                                    child: _PreviewPlaceholder(
+                                      clip: displayClip,
+                                      holdOriginal: holdOriginal,
+                                    ),
+                                  );
                                 }
-                                return _PreviewPlaceholder(
-                                  clip: selected,
-                                  holdOriginal: holdOriginal,
-                                );
+
+                                // Live Mask visual clipping (Linear/Mirror/Radial/Rect/Heart/Star + invert)
+                                if (displayClip != null &&
+                                    displayClip.mask.shape != MaskShape.none &&
+                                    !holdOriginal) {
+                                  stageContent = ClipPath(
+                                    clipper: _MaskShapeClipper(mask: displayClip.mask),
+                                    child: stageContent,
+                                  );
+                                }
+
+                                // Live FX + Transition preview
+                                if (displayClip != null && !holdOriginal) {
+                                  stageContent = _applyLiveFxAndTransition(
+                                    child: stageContent,
+                                    clip: displayClip,
+                                    playheadUs: snap.playheadUs,
+                                    frameSize: frameSize,
+                                  );
+                                }
+
+                                return stageContent;
                               },
                             ),
+                            // Aspect-ratio-aware Vignette & Film Grain live overlay
+                            if (!holdOriginal && selected != null)
+                              IgnorePointer(
+                                child: CustomPaint(
+                                  painter: _VignetteGrainPainter(
+                                    vignette: selected.colorGrade.adjust.vignette,
+                                    grain: selected.colorGrade.adjust.grain,
+                                    fx: selected.fx,
+                                    fxIntensity: selected.fxIntensity,
+                                    playheadUs: snap.playheadUs,
+                                  ),
+                                ),
+                              ),
+                            // Active Text & Sticker overlay clips at current playhead
+                            ..._buildActiveOverlays(snap),
                             // Mask dark outside scrim + contour guide
                             if (showMaskOverlay)
                               CustomPaint(
@@ -690,18 +732,94 @@ const List<double> _identityColorMatrix = <double>[
   0, 0, 0, 1, 0,
 ];
 
-/// Builds a 4x5 RGBA color matrix matching `ColorAdjust` for live preview feedback
-/// on the hardware video `Texture` surface (exposure, brightness, contrast, Rec.709
-/// saturation, temperature, tint, and fade black-lift).
-List<double> _buildAdjustColorMatrix(ColorAdjust a) {
+/// Builds a live 4x5 RGBA color matrix combining Adjust (13 params),
+/// active LUT preset tint, RGB Curves tonal lift/contrast, and 8-ch HSL aggregate tint.
+List<double> _buildCompositeColorMatrix(ColorGrade grade) {
+  final a = grade.adjust;
   final expGain = math.pow(2.0, a.exposure.clamp(-2.0, 2.0)).toDouble();
-  final contrast = (1.0 + a.contrast * 0.65).clamp(0.25, 2.2);
-  final brightOffset = a.brightness * 64.0;
+
+  // Subtle tonal shift from RGB Master curve midpoint & slope
+  final masterCurve = grade.curves.master;
+  double curveMidShift = 0.0;
+  double curveContrastBoost = 0.0;
+  if (masterCurve.length >= 2) {
+    final lo = masterCurve.first.y;
+    final hi = masterCurve.last.y;
+    curveContrastBoost = ((hi - lo) - 1.0) * 0.45;
+    double midSample = 0.5;
+    for (int i = 0; i < masterCurve.length - 1; i++) {
+      final p0 = masterCurve[i];
+      final p1 = masterCurve[i + 1];
+      if (0.5 >= p0.x && 0.5 <= p1.x) {
+        final span = math.max(1e-5, p1.x - p0.x);
+        final t = (0.5 - p0.x) / span;
+        midSample = p0.y + (p1.y - p0.y) * t;
+        break;
+      }
+    }
+    curveMidShift = (midSample - 0.5) * 90.0;
+  }
+
+  // Per-channel RGB curve bias
+  double channelBias(List<CurvePoint> pts) {
+    if (pts.length < 3) return 1.0;
+    double sum = 0;
+    for (final p in pts) {
+      sum += (p.y - p.x);
+    }
+    return (1.0 + (sum / pts.length) * 0.8).clamp(0.65, 1.45);
+  }
+
+  final contrast = (1.0 + a.contrast * 0.65 + curveContrastBoost).clamp(0.25, 2.2);
+  final brightOffset = a.brightness * 64.0 + a.shadows * 18.0 + a.highlights * 12.0 + curveMidShift;
   final fadeLift = a.fade.clamp(0.0, 1.0) * 45.0;
   final cOffset = (1.0 - contrast) * 127.5 + brightOffset + fadeLift;
 
-  // Rec.709 saturation blend matrix
-  final sat = (1.0 + a.saturation + a.vibrance * 0.45).clamp(0.0, 2.5);
+  // HSL aggregate saturation & luminance bias
+  double hslSatSum = 0.0;
+  double hslLumSum = 0.0;
+  for (final adj in grade.hsl.channels.values) {
+    hslSatSum += adj.saturation;
+    hslLumSum += adj.luminance;
+  }
+  final hslSatBoost = hslSatSum * 0.12;
+  final hslLumOffset = hslLumSum * 10.0;
+
+  // LUT preset tint approximation for live preview
+  double lutR = 1.0;
+  double lutG = 1.0;
+  double lutB = 1.0;
+  double lutSatMult = 1.0;
+  final lutAmt = grade.lut.intensity.clamp(0.0, 1.0);
+  switch (grade.lut.presetId) {
+    case 'cinematic_01':
+      lutR = 1.0 - 0.08 * lutAmt;
+      lutG = 1.0;
+      lutB = 1.0 + 0.12 * lutAmt;
+    case 'vintage_01':
+      lutR = 1.0 + 0.12 * lutAmt;
+      lutG = 1.0 + 0.04 * lutAmt;
+      lutB = 1.0 - 0.14 * lutAmt;
+      lutSatMult = 1.0 - 0.25 * lutAmt;
+    case 'teal_orange_01':
+      lutR = 1.0 + 0.1 * lutAmt;
+      lutG = 1.0 + 0.02 * lutAmt;
+      lutB = 1.0 + 0.08 * lutAmt;
+    case 'bw_film_01':
+      lutSatMult = 1.0 - lutAmt;
+    case 'warm_portrait_01':
+      lutR = 1.0 + 0.14 * lutAmt;
+      lutG = 1.0 + 0.03 * lutAmt;
+      lutB = 1.0 - 0.1 * lutAmt;
+    case 'moody_01':
+      lutR = 1.0 - 0.08 * lutAmt;
+      lutG = 1.0 - 0.04 * lutAmt;
+      lutB = 1.0 + 0.06 * lutAmt;
+      lutSatMult = 1.0 - 0.2 * lutAmt;
+  }
+
+  final sat = ((1.0 + a.saturation + a.vibrance * 0.45 + hslSatBoost) * lutSatMult)
+      .clamp(0.0, 2.5);
   const rw = 0.2126;
   const gw = 0.7152;
   const bw = 0.0722;
@@ -709,19 +827,360 @@ List<double> _buildAdjustColorMatrix(ColorAdjust a) {
   final sg = (1.0 - sat) * gw;
   final sb = (1.0 - sat) * bw;
 
-  // Temperature (warm = +R / -B) & Tint (+magenta = +R,+B / -G)
-  final rGain = (1.0 + a.temperature * 0.18 + a.tint * 0.08).clamp(0.5, 1.6);
-  final gGain = (1.0 - a.tint * 0.14).clamp(0.5, 1.6);
-  final bGain = (1.0 - a.temperature * 0.18 + a.tint * 0.08).clamp(0.5, 1.6);
+  final rGain = (1.0 + a.temperature * 0.18 + a.tint * 0.08) *
+      lutR *
+      channelBias(grade.curves.red);
+  final gGain = (1.0 - a.tint * 0.14) * lutG * channelBias(grade.curves.green);
+  final bGain = (1.0 - a.temperature * 0.18 + a.tint * 0.08) *
+      lutB *
+      channelBias(grade.curves.blue);
 
-  final rs = expGain * contrast * rGain;
-  final gs = expGain * contrast * gGain;
-  final bs = expGain * contrast * bGain;
+  final rs = expGain * contrast * rGain.clamp(0.5, 1.6);
+  final gs = expGain * contrast * gGain.clamp(0.5, 1.6);
+  final bs = expGain * contrast * bGain.clamp(0.5, 1.6);
+  final totalOffset = cOffset + hslLumOffset;
 
   return <double>[
-    (sr + sat) * rs, sg * rs, sb * rs, 0, cOffset,
-    sr * gs, (sg + sat) * gs, sb * gs, 0, cOffset,
-    sr * bs, sg * bs, (sb + sat) * bs, 0, cOffset,
+    (sr + sat) * rs, sg * rs, sb * rs, 0, totalOffset,
+    sr * gs, (sg + sat) * gs, sb * gs, 0, totalOffset,
+    sr * bs, sg * bs, (sb + sat) * bs, 0, totalOffset,
     0, 0, 0, 1, 0,
   ];
+}
+
+Path _buildMaskPath(MaskConfig mask, Size size) {
+  final center = Offset(mask.centerX * size.width, mask.centerY * size.height);
+  final rx = mask.scaleX * size.width * 0.45;
+  final ry = mask.scaleY * size.height * 0.45;
+
+  final local = Path();
+  switch (mask.shape) {
+    case MaskShape.linear:
+      local.addRect(Rect.fromLTWH(-size.width, 0, size.width * 2, size.height * 2));
+    case MaskShape.mirror:
+      local.addRect(Rect.fromCenter(center: Offset.zero, width: size.width * 2, height: ry));
+    case MaskShape.radial:
+      local.addOval(Rect.fromCenter(center: Offset.zero, width: rx * 2, height: ry * 2));
+    case MaskShape.rect:
+      local.addRect(Rect.fromCenter(center: Offset.zero, width: rx * 2, height: ry * 2));
+    case MaskShape.heart:
+      final w = rx * 1.1;
+      final h = ry * 1.1;
+      local.moveTo(0, h * 0.72);
+      local.cubicTo(-w * 1.2, h * 0.1, -w * 0.9, -h * 0.85, 0, -h * 0.25);
+      local.cubicTo(w * 0.9, -h * 0.85, w * 1.2, h * 0.1, 0, h * 0.72);
+      local.close();
+    case MaskShape.star:
+      const spikes = 5;
+      final outerR = math.max(rx, ry);
+      final innerR = outerR * 0.46;
+      for (int i = 0; i < spikes * 2; i++) {
+        final r = i.isEven ? outerR : innerR;
+        final angle = -math.pi / 2 + i * math.pi / spikes;
+        final pt = Offset(math.cos(angle) * r, math.sin(angle) * r);
+        if (i == 0) {
+          local.moveTo(pt.dx, pt.dy);
+        } else {
+          local.lineTo(pt.dx, pt.dy);
+        }
+      }
+      local.close();
+    case MaskShape.none:
+      local.addRect(Offset.zero & size);
+  }
+
+  final matrix = Matrix4.identity()
+    ..translate(center.dx, center.dy)
+    ..rotateZ(mask.rotationDeg * math.pi / 180);
+  return local.transform(matrix.storage);
+}
+
+class _MaskShapeClipper extends CustomClipper<Path> {
+  const _MaskShapeClipper({required this.mask});
+  final MaskConfig mask;
+
+  @override
+  Path getClip(Size size) {
+    final shape = _buildMaskPath(mask, size);
+    if (!mask.invert) return shape;
+    return Path()
+      ..fillType = PathFillType.evenOdd
+      ..addRect(Offset.zero & size)
+      ..addPath(shape, Offset.zero);
+  }
+
+  @override
+  bool shouldReclip(covariant _MaskShapeClipper oldClipper) => oldClipper.mask != mask;
+}
+
+class _VignetteGrainPainter extends CustomPainter {
+  const _VignetteGrainPainter({
+    required this.vignette,
+    required this.grain,
+    required this.fx,
+    required this.fxIntensity,
+    required this.playheadUs,
+  });
+
+  final double vignette;
+  final double grain;
+  final FxKind fx;
+  final double fxIntensity;
+  final int playheadUs;
+
+  @override
+  void paint(Canvas canvas, Size size) {
+    // Aspect-ratio-aware radial Vignette (plus VignettePulse FX)
+    final pulse = fx == FxKind.vignettePulse
+        ? (0.25 + 0.35 * (0.5 + 0.5 * math.sin(playheadUs / 180000.0))) * fxIntensity
+        : 0.0;
+    final vig = (vignette + pulse).clamp(0.0, 1.0);
+    if (vig > 0.01) {
+      final aspect = (size.width / math.max(1.0, size.height)).clamp(0.35, 3.0);
+      canvas.save();
+      canvas.translate(size.width / 2, size.height / 2);
+      canvas.scale(aspect, 1.0);
+      final radius = math.max(size.width, size.height) * 0.72;
+      final rect = Rect.fromCircle(center: Offset.zero, radius: radius);
+      final paint = Paint()
+        ..shader = ui.Gradient.radial(
+          Offset.zero,
+          radius,
+          [Colors.transparent, Colors.black.withOpacity((vig * 0.72).clamp(0.0, 0.85))],
+          const [0.45, 1.0],
+        );
+      canvas.drawRect(rect, paint);
+      canvas.restore();
+    }
+
+    // Midtone-blended subtle Film Grain dots (skip when 0.0)
+    final effGrain = math.max(grain, fx == FxKind.filmGrain ? fxIntensity : 0.0);
+    if (effGrain > 0.01) {
+      final rng = math.Random((playheadUs ~/ 33333) + 17);
+      final count = (effGrain * 220).round().clamp(16, 260).toInt();
+      final dotPaint = Paint()..strokeWidth = 1.1;
+      for (int i = 0; i < count; i++) {
+        final light = rng.nextBool();
+        dotPaint.color = (light ? Colors.white : Colors.black)
+            .withOpacity((effGrain * 0.16).clamp(0.02, 0.2));
+        canvas.drawPoints(
+          ui.PointMode.points,
+          [Offset(rng.nextDouble() * size.width, rng.nextDouble() * size.height)],
+          dotPaint,
+        );
+      }
+    }
+
+    // VHS / RetroScanlines horizontal lines
+    if (fx == FxKind.vhs || fx == FxKind.retroScanlines) {
+      final linePaint = Paint()
+        ..color = Colors.black.withOpacity((0.18 * fxIntensity).clamp(0.05, 0.35))
+        ..strokeWidth = 1.0;
+      for (double y = 0; y < size.height; y += 5) {
+        canvas.drawLine(Offset(0, y), Offset(size.width, y), linePaint);
+      }
+    }
+
+    // Halation subtle warm glow border
+    if (fx == FxKind.halation) {
+      final glowPaint = Paint()
+        ..color = const Color(0xFFFF7A30).withOpacity((0.22 * fxIntensity).clamp(0.04, 0.32))
+        ..style = PaintingStyle.stroke
+        ..strokeWidth = 16;
+      canvas.drawRect(Offset.zero & size, glowPaint);
+    }
+  }
+
+  @override
+  bool shouldRepaint(covariant _VignetteGrainPainter oldDelegate) =>
+      oldDelegate.vignette != vignette ||
+      oldDelegate.grain != grain ||
+      oldDelegate.fx != fx ||
+      oldDelegate.fxIntensity != fxIntensity ||
+      oldDelegate.playheadUs != playheadUs;
+}
+
+Widget _applyLiveFxAndTransition({
+  required Widget child,
+  required TimelineClip clip,
+  required int playheadUs,
+  required Size frameSize,
+}) {
+  Widget out = child;
+  final intensity = clip.fxIntensity.clamp(0.0, 1.0);
+
+  // Active FX preview
+  switch (clip.fx) {
+    case FxKind.blur:
+      final sigma = 1.0 + intensity * 6.0;
+      out = ImageFiltered(
+        imageFilter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+        child: out,
+      );
+    case FxKind.zoomPulse:
+      final scale = 1.0 + 0.08 * intensity * (0.5 + 0.5 * math.sin(playheadUs / 140000.0));
+      out = Transform.scale(scale: scale, child: out);
+    case FxKind.shake:
+      final dx = math.sin(playheadUs / 24000.0) * 6.0 * intensity;
+      final dy = math.cos(playheadUs / 19000.0) * 4.0 * intensity;
+      out = Transform.translate(offset: Offset(dx, dy), child: out);
+    case FxKind.glitch:
+    case FxKind.chromaticAberration:
+    case FxKind.prismSplit:
+      final shift = (clip.fx == FxKind.prismSplit ? 5.0 : 3.0) * intensity;
+      out = Stack(
+        fit: StackFit.expand,
+        children: [
+          Transform.translate(
+            offset: Offset(-shift, 0),
+            child: Opacity(opacity: 0.45, child: out),
+          ),
+          out,
+          Transform.translate(
+            offset: Offset(shift, 0),
+            child: Opacity(opacity: 0.25, child: out),
+          ),
+        ],
+      );
+    case FxKind.flash:
+      final alpha = (0.35 * intensity * (0.5 + 0.5 * math.sin(playheadUs / 120000.0))).clamp(0.0, 0.55);
+      out = Stack(
+        fit: StackFit.expand,
+        children: [out, IgnorePointer(child: ColoredBox(color: Colors.white.withOpacity(alpha)))],
+      );
+    default:
+      break;
+  }
+
+  // Active Transition preview if playhead is inside [timelineStartUs, timelineStartUs + transitionDurationUs]
+  final transDur = math.min(clip.transitionDurationUs, clip.outputDurationUs ~/ 2);
+  if (clip.transitionIn != TransitionKind.none &&
+      transDur > 0 &&
+      playheadUs >= clip.timelineStartUs &&
+      playheadUs <= clip.timelineStartUs + transDur) {
+    final p = ((playheadUs - clip.timelineStartUs) / transDur).clamp(0.0, 1.0);
+    switch (clip.transitionIn) {
+      case TransitionKind.dissolve:
+        out = Opacity(opacity: p, child: out);
+      case TransitionKind.blackFade:
+        out = Stack(
+          fit: StackFit.expand,
+          children: [out, ColoredBox(color: Colors.black.withOpacity(1.0 - p))],
+        );
+      case TransitionKind.whiteFade:
+        out = Stack(
+          fit: StackFit.expand,
+          children: [out, ColoredBox(color: Colors.white.withOpacity(1.0 - p))],
+        );
+      case TransitionKind.zoomIn:
+      case TransitionKind.crossZoom:
+        out = Transform.scale(scale: 0.72 + 0.28 * p, child: Opacity(opacity: p, child: out));
+      case TransitionKind.zoomOut:
+        out = Transform.scale(scale: 1.32 - 0.32 * p, child: Opacity(opacity: p, child: out));
+      case TransitionKind.slide:
+        out = Transform.translate(offset: Offset((1.0 - p) * frameSize.width, 0), child: out);
+      case TransitionKind.wipe:
+      case TransitionKind.radialWipe:
+        out = ClipRect(
+          child: Align(
+            alignment: Alignment.centerLeft,
+            widthFactor: p.clamp(0.02, 1.0),
+            child: out,
+          ),
+        );
+      case TransitionKind.blur:
+        final sigma = (1.0 - p) * 10.0;
+        out = ImageFiltered(
+          imageFilter: ui.ImageFilter.blur(sigmaX: sigma, sigmaY: sigma),
+          child: out,
+        );
+      case TransitionKind.spin:
+        out = Transform.rotate(
+          angle: (1.0 - p) * math.pi * 0.45,
+          child: Transform.scale(scale: 0.8 + 0.2 * p, child: out),
+        );
+      case TransitionKind.glitch:
+      case TransitionKind.shake:
+        out = Transform.translate(
+          offset: Offset(math.sin(p * math.pi * 10) * 10 * (1.0 - p), 0),
+          child: Opacity(opacity: (0.4 + 0.6 * p).clamp(0.0, 1.0), child: out),
+        );
+      case TransitionKind.none:
+        break;
+    }
+  }
+
+  return out;
+}
+
+List<Widget> _buildActiveOverlays(EngineSnapshot snap) {
+  final widgets = <Widget>[];
+  for (final clip in snap.overlayClips) {
+    if (snap.playheadUs < clip.timelineStartUs || snap.playheadUs >= clip.timelineEndUs) {
+      continue;
+    }
+    if (clip.kind == ClipKind.text) {
+      final st = clip.textStyle;
+      widgets.add(
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Center(
+              child: Transform.translate(
+                offset: Offset(clip.transform.x, clip.transform.y + 42),
+                child: Container(
+                  padding: st.backgroundPill
+                      ? const EdgeInsets.symmetric(horizontal: 12, vertical: 6)
+                      : EdgeInsets.zero,
+                  decoration: st.backgroundPill
+                      ? BoxDecoration(
+                          color: Color(st.backgroundColor),
+                          borderRadius: BorderRadius.circular(8),
+                        )
+                      : null,
+                  child: Text(
+                    st.text,
+                    textAlign: TextAlign.center,
+                    style: TextStyle(
+                      color: Color(st.color),
+                      fontSize: (st.fontSize * 0.48).clamp(12.0, 34.0).toDouble(),
+                      fontWeight: FontWeight.w700,
+                      letterSpacing: st.letterSpacing,
+                      height: st.lineHeight,
+                      shadows: st.shadowEnabled
+                          ? const [Shadow(blurRadius: 6, offset: Offset(0, 2), color: Colors.black87)]
+                          : null,
+                    ),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    } else if (clip.kind == ClipKind.sticker) {
+      widgets.add(
+        Positioned.fill(
+          child: IgnorePointer(
+            child: Center(
+              child: Transform.translate(
+                offset: Offset(clip.transform.x, clip.transform.y),
+                child: Container(
+                  padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 6),
+                  decoration: BoxDecoration(
+                    color: KadrColors.accentYellow.withOpacity(0.9),
+                    borderRadius: BorderRadius.circular(8),
+                  ),
+                  child: Text(
+                    clip.label,
+                    style: const TextStyle(color: KadrColors.canvas, fontSize: 12, fontWeight: FontWeight.w700),
+                  ),
+                ),
+              ),
+            ),
+          ),
+        ),
+      );
+    }
+  }
+  return widgets;
 }

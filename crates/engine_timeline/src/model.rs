@@ -935,6 +935,23 @@ impl Clip {
         self.timeline_start_us + self.timeline_duration_us()
     }
 
+    /// Returns the safe effective duration of `transition_in`, clamped to
+    /// `min(self_dur / 2, prev_dur / 2)` so short clips never overlap or produce invalid ratios.
+    pub fn effective_transition_in_us(&self, prev_clip_dur_us: Option<TimeUs>) -> TimeUs {
+        let Some(tr) = self.transition_in else {
+            return TimeUs::ZERO;
+        };
+        if tr.kind == TransitionType::None || tr.duration_us.0 <= 0 {
+            return TimeUs::ZERO;
+        }
+        let curr_half = TimeUs(self.timeline_duration_us().0.max(0) / 2);
+        let max_dur = match prev_clip_dur_us {
+            Some(prev) => curr_half.min(TimeUs(prev.0.max(0) / 2)),
+            None => curr_half,
+        };
+        tr.duration_us.clamp(TimeUs::ZERO, max_dur)
+    }
+
     /// Validates that clip timing is well-formed.
     pub fn validate(&self) -> Result<(), TimelineError> {
         if self.source_out_us <= self.source_in_us {

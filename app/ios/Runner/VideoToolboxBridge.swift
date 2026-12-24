@@ -127,7 +127,8 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
 
     if currentVideoPath == resolvedURL.path, let player = videoPlayer {
       player.volume = targetVol
-      let currentMs = Int(CMTimeGetSeconds(player.currentTime()) * 1000.0)
+      let rawSec = CMTimeGetSeconds(player.currentTime())
+      let currentMs = rawSec.isFinite ? Int(rawSec * 1000.0) : positionMs
       if abs(currentMs - positionMs) > 180 {
         seekVideo(positionMs: positionMs)
       }
@@ -181,7 +182,8 @@ final class VideoToolboxBridge: NSObject, FlutterTexture {
   func playVideo(positionMs: Int, speed: Float, volume: Float, muted: Bool) {
     guard let player = videoPlayer else { return }
     player.volume = muted ? 0.0 : min(max(volume, 0.0), 1.0)
-    let currentMs = Int(CMTimeGetSeconds(player.currentTime()) * 1000.0)
+    let rawSec = CMTimeGetSeconds(player.currentTime())
+    let currentMs = rawSec.isFinite ? Int(rawSec * 1000.0) : positionMs
     if abs(currentMs - positionMs) > 180 {
       seekVideo(positionMs: positionMs)
     }
