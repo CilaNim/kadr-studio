@@ -279,7 +279,7 @@ mod tests {
         let left_end_opa = left
             .keyframes
             .opacity
-            .evaluate(left.timeline_duration_us())
+            .evaluate(split_at)
             .expect("left opacity");
         let right_start_opa = right
             .keyframes

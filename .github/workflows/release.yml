@@ -254,7 +254,7 @@ jobs:
   build-ios:
     name: Build iOS (unsigned IPA)
     needs: prepare
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 45
     env:
       TAG: ${{ needs.prepare.outputs.tag }}
@@ -428,6 +428,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: [prepare, build-android, build-ios]
+    if: ${{ always() && needs.prepare.result == 'success' && (needs.build-android.result == 'success' || needs.build-ios.result == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:
@@ -489,7 +490,5 @@ jobs:
           name: Kadr Studio ${{ env.TAG }}
           body_path: ${{ runner.temp }}/release-notes.md
           files: |
-            dist/KadrStudio-${{ env.TAG }}-android-universal.apk
-            dist/KadrStudio-${{ env.TAG }}-android.aab
-            dist/KadrStudio-${{ env.TAG }}-ios.ipa
+            dist/KadrStudio-${{ env.TAG }}-*
             dist/SHA256SUMS.txt
