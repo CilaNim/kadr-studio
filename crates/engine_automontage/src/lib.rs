@@ -80,8 +80,9 @@ mod tests {
         let mut t = 0_i64;
         let mut i = 0_u8;
         while t < duration_us {
-            let lo = 45_u8.saturating_add((i.wrapping_mul(11).wrapping_add(phase_shift)) % 35);
-            let hi = 175_u8.saturating_add((i.wrapping_mul(7).wrapping_add(phase_shift)) % 35);
+            let drift = i % 6;
+            let lo = 52_u8.saturating_add(phase_shift % 6).saturating_add(drift);
+            let hi = 180_u8.saturating_add(phase_shift % 6).saturating_add(drift);
             frames.push(make_checker_frame(t, 64, 36, lo, hi, tile));
             t += step_us;
             i = i.wrapping_add(1);
